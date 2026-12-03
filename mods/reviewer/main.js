@@ -161,6 +161,8 @@ export default class Changes extends View {
     this.noteText = "";
     this.refresh(cx);
     cx.timer.every(10000, (cx) => this.refresh(cx));
+    // Losing the keyboard to another pane draws nothing by itself: redraw when the focus ring changes.
+    cx.timer.every(300, (cx) => { if (this.handle.is_focused() !== this.ring) cx.notify(); });
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
@@ -882,6 +884,7 @@ export default class Changes extends View {
     // The dialog reports a sent review through a shared key; the draft goes.
     const sent = shared(SENT), p = this.pending;
     if (p && sent?.id === p.id) cx.timer.after(1, (cx) => this.sentDone(p, cx));
+    const focus = this.handle.is_focused(); this.ring = focus;
     const t = theme(), colors = palette(props()?.palette, t), add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
     const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
     const target = this.target(), n = this.comments.length, canAsk = Boolean(this.open && this.rows.length);
@@ -891,7 +894,7 @@ export default class Changes extends View {
     for (const c of this.comments) perFile[c.path] = (perFile[c.path] ?? 0) + 1;
     const button = (id, label, primary, action) => div().id(id).h(24).px(10).flex().items_center().rounded(6).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground).text_size(12).font_medium().cursor_pointer().hover((s) => s.opacity(0.88)).on_click(action).child(label);
     const link = (id, label, action) => div().id(id).h(24).px(8).flex().items_center().rounded(6).text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(action).child(label);
-    return v_flex().id("changes").size_full().min_h(0).relative().rounded(10).overflow_hidden().bg(t.background).border_1().border_color(this.handle.is_focused() || this.typing || this.composer ? t.accent : t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)
+    return v_flex().id("changes").size_full().min_h(0).relative().rounded(10).overflow_hidden().bg(t.background).border_1().border_color(focus || this.typing || this.composer ? t.accent : t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)
       // A click on the panel's own background takes the keyboard, like clicking a pane (never from the comment box or the commit input).
       .on_mouse_down("left", (_e, cx) => { if (!this.typing && !this.composer) this.handle.focus(); cx.notify(); })
       .on_size_change((size, cx) => { const w = this.size?.width; this.size = size; if (w !== size.width) { this.rebuild(); cx.notify(); } })
