@@ -37,7 +37,7 @@
 //          base: the branch reviews are against (default: origin/HEAD, else main, else master) }.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, Scrollbar, v_virtual_list, VirtualListScrollHandle, Popover } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, nextCommand, props, shared, setShared, closeOverlay, run } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, nextCommand, props, shared, setShared, closeOverlay, run, layout } from "herdr";
 import { tokenize, languageOf } from "./highlight.js";
 import { ask } from "./ask.js";
 import { palette } from "./palette.js";
@@ -50,6 +50,10 @@ function location() {
   return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
 }
 const key = () => JSON.stringify(location());
+// Reviewer panes some copy has taken as its own (see here()).
+const claimed = new Set();
+// Whether a layout tree has a block showing this mod (the side panel).
+const hasBlock = (node) => node?.content?.mod === "reviewer" || (node?.children ?? []).some(hasBlock);
 const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
 const NONE = "#00000000", SENT = "reviewer.sent", DRAFTS = "reviewer.drafts", SCOPE = "reviewer.scope", LAST = "reviewer.last", VIEWED = "reviewer.viewed", SIDE = "reviewer.side";
 // The review scopes, in picker order; "commit" (one picked commit vs its
@@ -59,7 +63,7 @@ const SCOPES = ["work", "last", "branch"];
 const LOG_SIZE = 100;
 // From this width the file list is a column beside the diff, not a strip above it.
 const WIDE = 900, LIST_WIDTH = 280, HEAD_H = 34, MAX_DOCS = 150;
-const OPEN = "reviewer.open", OPEN_TTL = 30_000, FULL = "reviewer.full", WRAP = "reviewer.wrap";
+const OPEN = "reviewer.open", OPEN_TTL = 30_000, FULL = "reviewer.full", WRAP = "reviewer.wrap", HOMES = "reviewer.homes", BACK = "reviewer.back";
 // Diff lines shown at most; with the unchanged lines filled in, file lines at
 // most (a bigger file shows its hunks only). A fold this short is just shown.
 const DIFF_LINES = 1500, FILE_LINES = 30000, FILE_BYTES = 2_000_000, SHORT_GAP = 2;
@@ -196,6 +200,7 @@ export default class Changes extends View {
         else if (c === "full") this.toggleFull(cx);
         else if (c === "wrap") this.toggleWrap(cx);
         else if (c === "side") { setShared(SIDE, this.side() === "left" ? "right" : "left"); }
+        else if (c === "tab") this.toggleTab();
         // pane.go (cmd-alt-arrows) gave this panel the keyboard.
         else if (c === "focus") { if (this.composer) this.note.focus(); else this.handle.focus(); }
         cx.notify();
@@ -218,7 +223,7 @@ export default class Changes extends View {
 
   refresh(cx) {
     if (this.loading || this.busy) return;
-    const { cwd, on } = location(), context = key(), request = shared(OPEN);
+    const { cwd, on } = this.location(), context = this.key(), request = shared(OPEN);
     // The request this refresh answers; render never starts another refresh
     // for the same id, so a repo whose git keeps failing is read once, not in a loop.
     this.tried = request?.id ?? this.tried;
@@ -231,7 +236,7 @@ export default class Changes extends View {
     cx.spawn(async (cx) => {
       try {
         const top = await exec("git", [...READ, "rev-parse", "--show-toplevel"], { cwd, on });
-        if (key() !== context) return;
+        if (this.key() !== context) return;
         if (top.code !== 0) { this.root = null; this.files = []; this.clearDocs(); this.open = null; this.error = "Not a git repository"; return; }
         const root = top.stdout.trim(), git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
         const status = await git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);
@@ -293,7 +298,7 @@ export default class Changes extends View {
           files.push({ path, status: s, fresh, ...stat });
         }
         await this.countUntracked(files, root, on);
-        if (key() !== context) return;
+        if (this.key() !== context) return;
         if (root !== this.root || scope !== this.scope || sha !== this.sha || range.join(" ") !== this.range.join(" ")) { this.clearDocs(); }
         const changedSet = root !== this.root || scope !== this.scope || sha !== this.sha;
         this.root = root; this.on = on; this.hasHead = hasHead; this.scope = scope; this.sha = sha; this.scopeInfo = info; this.range = range;
@@ -317,8 +322,8 @@ export default class Changes extends View {
         for (const path of [...this.docs.keys()]) if (!files.some((f) => f.path === path)) this.docs.delete(path);
         this.rebuild(); cx.notify();
         await this.loadAll(context, cx);
-        if (key() === context && this.pendingScroll) { this.scrollToFile(this.pendingScroll); this.pendingScroll = null; }
-      } catch (e) { if (key() === context) this.error = String(e); }
+        if (this.key() === context && this.pendingScroll) { this.scrollToFile(this.pendingScroll); this.pendingScroll = null; }
+      } catch (e) { if (this.key() === context) this.error = String(e); }
       finally { this.loading = false; cx.notify(); }
     });
   }
@@ -342,17 +347,97 @@ export default class Changes extends View {
     }
   }
 
-  // The reviewer pane to pop out of the shown tab: the focused one, else the tab's only one; null when there is none or it is alone in its tab.
-  mine() {
-    const f = focused(), all = panes().filter((p) => p.tab === f?.tab), mods = all.filter((p) => p.mod === "reviewer");
-    const me = mods.find((p) => p.pane === f?.pane) ?? (mods.length === 1 ? mods[0] : null);
-    return me && all.length > 1 ? me : null;
+  // The pane this copy is shown in, or null in a dialog or a layout block (the
+  // side panel). A mod pane is not told its id, but pane.split and tab.new
+  // focus the pane they make, so a copy takes the focused reviewer pane nobody
+  // has taken, else (after a restart) the shown tab's only one. While the shown
+  // layout has a reviewer block of its own, only copies opened with props
+  // `as: "pane"` (the Changes button and the moves below) look for a pane.
+  here() {
+    if (this.overlay) return null;
+    const all = panes();
+    if (this.pane) { const p = all.find((p) => p.pane === this.pane); if (p) return p; claimed.delete(this.pane); this.pane = null; }
+    if (props()?.as !== "pane" && hasBlock(layout())) return null;
+    const f = focused(), free = all.filter((p) => p.mod === "reviewer" && !claimed.has(p.pane));
+    const tabs = free.filter((p) => p.tab === f?.tab), p = free.find((p) => p.pane === f?.pane) ?? (tabs.length === 1 ? tabs[0] : null);
+    if (!p) return null;
+    this.pane = p.pane; claimed.add(p.pane);
+    // Herdr's pane header shows the pane's name, else the mod's ("reviewer").
+    if (!p.name) run("pane.rename", { pane: p.pane, name: "Changes" });
+    return p;
   }
-  popOut(cx) {
-    const me = this.mine();
-    if (!me) return;
-    try { run("tab.new", { name: "Review", mod: "reviewer" }); run("pane.close", { pane: me.pane }); }
-    catch (e) { this.note_ = `Cannot pop out: ${e}`; cx.notify(); }
+  // What is reviewed. In a pane, the repo of its own tab: the focused pane
+  // there, else the last one that was, else the pane it was opened beside (or
+  // left for a tab of its own), else any terminal in the tab. A mod pane has no
+  // folder, so following the focus as the side panel does would land on the
+  // space's folder whenever the review itself has the keyboard.
+  location() {
+    const here = this.here();
+    if (!here) return location();
+    const all = panes(), f = focused(), find = (id) => id ? all.find((p) => p.pane === id && p.cwd) : null;
+    const tab = all.filter((p) => p.tab === here.tab && p.cwd);
+    const p = tab.find((p) => p.pane === f?.pane) ?? find(this.lastPane) ?? find(props()?.beside) ?? find(props()?.home?.beside) ?? tab[0];
+    if (!p) return location();
+    this.lastPane = p.pane;
+    return { cwd: p.cwd, on: spaces().find((s) => s.active)?.machine ?? null };
+  }
+  key() { return JSON.stringify(this.location()); }
+  // Where a review in a tab of its own came from ({ tab, beside }), while that tab is still open.
+  home(here) {
+    const h = props()?.home;
+    return here && h?.tab && h.tab !== here.tab && panes().some((p) => p.tab === h.tab) ? h : null;
+  }
+  // The props a moved copy starts with: the block props (palette, font size...) and where it is.
+  passOn(extra) { const { home: _h, beside: _b, overlay: _o, dialog: _d, ...rest } = props() ?? {}; return { ...rest, as: "pane", ...extra }; }
+  // The new copy opens on the file at the top of this one (it opens on the repo's last picked file).
+  keepPlace() { const top = this.topFile(); if (top && this.root) this.remember(LAST, top); }
+  // Own tab: the review moves into a new tab, remembering the pane it sat beside.
+  ownTab() {
+    const here = this.here();
+    if (!here) return;
+    const others = panes().filter((p) => p.tab === here.tab && p.pane !== here.pane);
+    if (!others.length) return;
+    const beside = others.find((p) => p.pane === props()?.beside) ?? others[0];
+    this.keepPlace();
+    run("tab.new", { name: "Review", mod: "reviewer", props: this.passOn({ home: { tab: here.tab, beside: beside.pane } }) });
+    run("pane.close", { pane: here.pane });
+  }
+  // The tab button and `reviewer.tab`: Own tab beside other panes, else Back.
+  toggleTab() {
+    const here = this.here();
+    if (!here) return;
+    if (panes().some((p) => p.tab === here.tab && p.pane !== here.pane)) this.ownTab(); else if (this.home(here)) this.goBack();
+  }
+  // Back: the review is split in again beside the pane it left, that tab is
+  // shown and this one closed, so the tab looks as it did. With its tab gone
+  // (or holding a review again) it just closes, or shows that tab.
+  goBack() {
+    const here = this.here();
+    if (!here) return;
+    const home = this.home(here), there = home ? panes().filter((p) => p.tab === home.tab) : [];
+    this.keepPlace();
+    if (there.length && !there.some((p) => p.mod === "reviewer")) {
+      const beside = there.find((p) => p.pane === home.beside) ?? there.find((p) => p.focused) ?? there[0];
+      run("tab.select", { id: home.tab });
+      run("pane.split", { direction: "right", pane: beside.pane, mod: "reviewer", props: this.passOn({ beside: beside.pane }) });
+    } else if (there.length) run("tab.select", { id: home.tab });
+    run("tab.close", { id: here.tab });
+  }
+  // A review in a tab of its own records where it came from in shared HOMES,
+  // so the tab bar's Changes button can light up and show it from there; the
+  // button asks it to go back with a one-shot BACK request naming its tab.
+  syncTab(here, cx) {
+    const homes = shared(HOMES) ?? {}, home = this.home(here), alone = here && panes().filter((p) => p.tab === here.tab).length === 1;
+    if (here && alone && home && (homes[here.tab]?.tab !== home.tab || homes[here.tab]?.beside !== home.beside)) {
+      const live = new Set(panes().map((p) => p.tab)), next = {};
+      for (const [id, h] of Object.entries(homes)) if (live.has(id)) next[id] = h;
+      setShared(HOMES, { ...next, [here.tab]: home });
+    }
+    const back = shared(BACK);
+    if (here && back?.tab === here.tab && back.id !== this.backDone) {
+      this.backDone = back.id; setShared(BACK, null);
+      if (Date.now() - (back.at ?? 0) < OPEN_TTL) cx.timer.after(1, () => this.goBack());
+    }
   }
 
   // A request's path relative to the repo `root` on machine `on` ("" for the
@@ -454,7 +539,7 @@ export default class Changes extends View {
     if (!root || !this.hasHead) return;
     cx.spawn(async (cx) => {
       const r = await exec("git", [...READ, "log", "--first-parent", `-n${LOG_SIZE}`, "--format=%H%x1f%h%x1f%s%x1f%ar%x1f%an", ...(merge ? [`${merge}..HEAD`] : []), "--"], { cwd: root, on });
-      if (key() !== context || root !== this.root) return;
+      if (this.key() !== context || root !== this.root) return;
       this.log = r.code !== 0 ? [] : r.stdout.split("\n").filter(Boolean).map((l) => { const [sha, short, subject, when, author] = l.split("\x1f"); return { sha, short, subject, when, author }; });
       cx.notify();
     });
@@ -469,9 +554,9 @@ export default class Changes extends View {
       if (r?.code === 0) chunks = splitDiff(r.stdout);
     }
     for (const file of files) {
-      if (key() !== context || root !== this.root) return;
+      if (this.key() !== context || root !== this.root) return;
       try { await this.loadDoc(file, chunks.get(file.path), context); }
-      catch { if (key() === context) this.setDoc(file.path, ["Cannot preview this diff (too large or unreadable)"], "error"); }
+      catch { if (this.key() === context) this.setDoc(file.path, ["Cannot preview this diff (too large or unreadable)"], "error"); }
       cx.notify();
     }
   }
@@ -511,7 +596,7 @@ export default class Changes extends View {
       }
     }
     if (lines.length > (lines.some((l) => l[0] === "=") ? FILE_LINES + DIFF_LINES : DIFF_LINES)) lines = lines.slice(0, DIFF_LINES);
-    if (key() === context && root === this.root) this.setDoc(path, lines.map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line), raw);
+    if (this.key() === context && root === this.root) this.setDoc(path, lines.map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line), raw);
   }
   // A file beyond the loaded ones, opened by a click.
   ensure(path, cx) {
@@ -572,7 +657,7 @@ export default class Changes extends View {
     return this.items.length ? this.items[this.items.length - 1].path ?? null : null;
   }
   current() { return this.topShown ?? this.open; }
-  scrollToFile(path) { const i = this.headAt.get(path); if (i !== undefined) this.scroll.scroll_to_item(i); }
+  scrollToFile(path) { const i = this.headAt.get(path); if (i !== undefined) this.scroll.scroll_to_item(i, "top"); }
   side() { const v = shared(SIDE) ?? props()?.tree_side; return v === "right" ? "right" : "left"; }
 
   // Sizes that depend on the font: the gutter (wide enough for the largest
@@ -833,7 +918,7 @@ export default class Changes extends View {
   }
 
   commit(cx) {
-    if (!this.message.trim() || !this.root || this.busy || this.loading || this.context !== key()) return;
+    if (!this.message.trim() || !this.root || this.busy || this.loading || this.context !== this.key()) return;
     const root = this.root, on = this.on, context = this.context, message = this.message.trim();
     this.busy = true; this.note_ = null;
     cx.spawn(async (cx) => {
@@ -842,8 +927,8 @@ export default class Changes extends View {
           const r = await exec("git", args, { cwd: root, on });
           if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
         }
-        if (key() === context) { this.message = ""; this.input.set_value(""); }
-      } catch (e) { if (key() === context) this.note_ = `Commit failed: ${e}`; }
+        if (this.key() === context) { this.message = ""; this.input.set_value(""); }
+      } catch (e) { if (this.key() === context) this.note_ = `Commit failed: ${e}`; }
       finally { this.busy = false; this.refresh(cx); cx.notify(); }
     });
     cx.notify();
@@ -1015,7 +1100,7 @@ export default class Changes extends View {
     if (this.dialog) return this.dialog.render(cx);
     const request = shared(OPEN);
     if (request != null && this.stale(request)) cx.timer.after(1, () => setShared(OPEN, null));
-    else if (key() !== this.context || (request?.id !== this.tried && this.requestedFile(request) !== null)) this.refresh(cx);
+    else if (this.key() !== this.context || (request?.id !== this.tried && this.requestedFile(request) !== null)) this.refresh(cx);
     const size = codeSize();
     if (size !== this.fontSize) { this.fontSize = size; this.row = rowOf(size); this.measure(); }
     // "Full file" may have been switched in another copy of the panel.
@@ -1035,7 +1120,11 @@ export default class Changes extends View {
     const viewedCount = this.files.filter((f) => this.isViewed(f.path)).length, topPath = this.topShown;
     const button = (id, label, primary, action) => div().id(id).h(24).px(10).flex().items_center().rounded(6).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground).text_size(12).font_medium().cursor_pointer().hover((s) => s.opacity(0.88)).on_click(action).child(label);
     const link = (id, label, action) => div().id(id).h(24).px(8).flex().items_center().rounded(6).text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(action).child(label);
-    return v_flex().id("changes").size_full().min_h(0).relative().rounded(10).overflow_hidden().bg(t.background).border_1().border_color(focus || this.typing || this.composer ? t.accent : t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)
+    // In a pane Herdr draws the frame (border, focus ring, a header naming it "Changes"); elsewhere the panel draws its own.
+    const here = this.here(), framed = !here;
+    this.syncTab(here, cx);
+    return v_flex().id("changes").size_full().min_h(0).relative().overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13).track_focus(this.handle)
+      .when(framed, (e) => e.rounded(10).border_1().border_color(focus || this.typing || this.composer ? t.accent : t.border))
       // A click on the panel's own background takes the keyboard, like clicking a pane (never from the comment box or the commit input).
       .on_mouse_down("left", (_e, cx) => { if (!this.typing && !this.composer) this.handle.focus(); cx.notify(); })
       .on_size_change((size, cx) => { const w = this.size?.width; this.size = size; if (w !== size.width) { this.rebuild(); cx.notify(); } })
@@ -1045,14 +1134,13 @@ export default class Changes extends View {
         else if (e.key === "escape" && this.overlay) { closeOverlay(this.overlay); cx.stop_propagation(); }
         else if (e.key === "enter" && (e.modifiers?.platform || e.modifiers?.control) && this.composer) { this.addComment(cx); cx.stop_propagation(); }
       })
-      .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
-        .child(div().font_semibold().child("Changes"))
+      .child(h_flex().h(framed ? 42 : 38).flex_none().px(framed ? 14 : 10).gap(8).items_center().border_b(1).border_color(t.border)
+        .when(framed, (e) => e.child(div().font_semibold().child("Changes")))
         .child(div().h(24).px(8).flex().items_center().rounded(6).border_1().border_color(t.border).text_size(12).text_color(t.muted).child(`${this.files.length} files${viewedCount ? ` · ${viewedCount} viewed` : ""}`))
         .child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`))
         .when(Boolean(this.root) && this.hasHead, (e) => e.child(this.scopePicker(t)))
         .child(div().flex_1())
-        // Pop this pane out into a tab of its own (not offered in a dialog, or when it is already alone in its tab).
-        .when(!this.overlay && Boolean(this.mine()), (e) => e.child(div().id("pop-out").size(24).flex().items_center().justify_center().rounded(6).border_1().border_color(t.border).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Pop out into its own tab").on_click((_e, cx) => this.popOut(cx)).child("↗")))
+        .when(Boolean(here), (e) => e.child(this.tabToggle(t, here)))
         // Full file: the icon shows what a click does (unfold when folded, fold when the whole file shows).
         .when([...this.docs.values()].some((d) => d.gaps.length), (e) => e.child(div().id("full-file").size(24).flex().items_center().justify_center().rounded(6).border_1().border_color(this.full() ? t.accent : t.border).bg(this.full() ? t.accent + "22" : NONE).text_color(this.full() ? t.accent : t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip(this.full() ? "Fold the unchanged lines" : "Show the whole file").on_click((_e, cx) => this.toggleFull(cx))
@@ -1087,6 +1175,20 @@ export default class Changes extends View {
       .when(!this.overlay, (e) => e.child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
         .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
         .child(div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commit(cx)).child(this.busy ? "Committing…" : "Commit"))));
+  }
+
+  // One button moves the review between its tab and a tab of its own: "Own tab"
+  // beside other panes, "Back to <tab>" alone in a tab it was moved into.
+  tabToggle(t, here) {
+    const others = panes().some((p) => p.tab === here.tab && p.pane !== here.pane), home = others ? null : this.home(here);
+    if (!others && !home) return div();
+    const name = home ? spaces().flatMap((s) => s.tabs ?? []).find((tb) => tb.id === home.tab)?.name ?? "" : "";
+    const label = others ? "Own tab" : /^\d+$/.test(name) ? `Back to tab ${name}` : name.length > 18 ? "Back" : `Back to ${name}`;
+    return h_flex().id("tab-toggle").h(24).px(8).gap(5).items_center().rounded(6).border_1().border_color(t.border).text_size(12).text_color(t.dim).cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(others ? "Move the review into a tab of its own" : `Put the review back beside the pane it left${name ? ` in “${name}”` : ""}`)
+      .on_click((_e, cx) => { cx.stop_propagation(); this.toggleTab(); })
+      .child(svg(others ? "mods/reviewer/own-tab.svg" : "mods/reviewer/back.svg").size(13)).child(label);
   }
 
   // A press on a list row: its key says what it is (`h:<path>` header, `r:<i>:<path>` line, `f:<gap>:<path>` fold, `c:<id>` comment).

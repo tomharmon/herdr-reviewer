@@ -3,7 +3,7 @@
   "title": "Reviewer",
   "focusable": true,
   "overlay": { "kind": "dialog", "width": 0.75, "height": 0.9 },
-  "version": "0.10.0",
+  "version": "0.11.0",
   "cloned_from": {
     "name": "changes",
     "version": "0.1.8"

@@ -65,45 +65,53 @@ Everything the shipped panel did (file list, diff, commit box) stays.
 
 ## Install
 
-1. Run `scripts/install.sh`. It copies `mods/reviewer/` into
-   `~/.config/herdr-app/mods/` (or `$HERDR_APP_HOME/mods/`) and runs
-   `herdr-app check` on the copy. Without the script: copy the folder by
-   hand and run `herdr-app check ~/.config/herdr-app/mods/reviewer`. Don't
-   symlink it; Herdr loads a linked folder but never reloads it.
-2. With Herdr open, the script then puts Reviewer where the Changes panel
-   is: it swaps the `changes` block in the shown layout for `reviewer`, so
-   the Changes button in the tab bar opens Reviewer. Herdr's own layouts
-   are read-only, so if you are on one (such as the default `main`) the
-   script clones it as `<name>-reviewer` and switches to it; the clone
-   keeps your sizes and look. A layout you cloned yourself is edited in
-   place. It also lifts the panel's 900px width cap so you can drag it
-   wider; the terminals beside it narrow as it grows (this step needs
-   `python3`; without it the cap stays). Pass `--no-layout` to skip this
-   step.
+1. Run `scripts/install.sh`. It copies `mods/reviewer/` and
+   `mods/tabs-reviewer/` into `~/.config/herdr-app/mods/` (or
+   `$HERDR_APP_HOME/mods/`) and runs `herdr-app check` on each copy. Without
+   the script: copy both folders by hand and run `herdr-app check` on them.
+   Don't symlink them; Herdr loads a linked folder but never reloads it.
+2. With Herdr open, the script then swaps the shown layout's tab bar (the
+   `tabs` block) for `tabs-reviewer`: Herdr's tab bar with one change, its
+   Changes button opens Reviewer as a pane. Herdr's own layouts are
+   read-only, so if you are on one (such as the default `main`) the script
+   clones it as `<name>-reviewer` and switches to it; the clone keeps your
+   sizes and look. A layout you cloned yourself is edited in place. Pass
+   `--no-layout` to skip this step.
 3. Run the script again after each update or checkout; Herdr reloads the
-   panel in place. In a layout that already shows `reviewer` it only lifts
-   the width cap, if that hasn't been done, and takes out the 480px
-   minimum 0.5.1 gave the terminal area, which pushed a wide panel out of
-   the window.
+   mods in place.
 
 Without the script, or with Herdr closed, do step 2 by hand: in your own
 layout (`herdr-app do layout.clone '{"name":"main","as":"main-reviewer"}'`
-if you are on a shipped one), replace the `changes` block's mod with
-`reviewer`, or add a new block for it. For a wider panel, raise `"max"`
-on the node that holds it (`panel` in `main`). Herdr never overwrites it, since it
-is a clone of the shipped `changes` mod rather than the shipped mod itself.
+if you are on a shipped one), replace the `tabs` block's mod with
+`tabs-reviewer`. Herdr never overwrites either mod, since they are clones of
+its shipped `changes` and `tabs` mods rather than the shipped mods.
 
-Optionally bind a key to pop Reviewer up as a dialog, in `keys.json`:
-`"cmd-r": "mod.open:reviewer"`. The same key and Esc close it, it has no
-commit bar, and it closes itself once a review or question is sent. 
-Reviewer is also a plain pane: `herdr-app do pane.split '{"direction":"right","mod":"reviewer"}'`
-splits it in beside the focused pane of the current tab (`tab.new` with
-`"mod": "reviewer"` makes a tab of its own). Unlike the side panel, which is
-window-wide and follows you into every tab, a pane belongs to its tab. To get
-a Changes button that does this, clone Herdr's `tabs` mod and make its
-Changes button run that `pane.split` (and `pane.close` on the tab's reviewer
-pane when it is open). A ↗ button in the header of a reviewer pane pops it
-out into a tab of its own (it shows when the tab has other panes too).
+## Where it opens
+
+The review belongs to a tab, like any pane:
+
+- **Changes** (in the tab bar) splits Reviewer in to the right of the pane
+  you have focused, and lights up while the shown tab has a review. Click it
+  again to close the review.
+- **Own tab** (in Reviewer's toolbar) moves the review into a tab of its
+  own, called Review, for a full-width look. There the button reads **Back
+  to ‹tab›**: it puts the review back beside the pane it left, closes the
+  Review tab and shows the old tab, laid out as before. While the review is
+  away, Changes stays lit in the old tab and takes you to it; in the Review
+  tab it goes back. The move keeps your drafts, viewed marks and scope, and
+  reopens on the file you were at. `reviewer.tab` does the same as the
+  button.
+- A Reviewer pane reviews the repo of its own tab: the terminal you last
+  focused there, else the one it opened beside.
+
+In a pane, Herdr draws the frame: the header names it *Changes* and holds the
+split, zoom and close buttons (zoom shows only the review in its tab, and
+back). Reviewer still works as a layout block (the side panel) or a dialog,
+where it draws its own frame. To pop it up as a dialog, bind a key in
+`keys.json`: `"cmd-r": "mod.open:reviewer"`. The same key and Esc close it,
+it has no commit bar, and it closes itself once a review or question is
+sent. From a script, `herdr-app do pane.split '{"direction":"right","mod":"reviewer","props":{"as":"pane"}}'`
+opens it as the Changes button does.
 
 All changed files scroll in one list, like a GitHub or GitLab review: each
 file has a header (click it to fold the file), and the tree jumps to a file.
@@ -116,8 +124,8 @@ changes. Marks are per repo and scope.
 The changed files show as a folder tree (single-child folder chains are one
 row); in a view 900px wide or more the list is a column beside the diff.
 Reviewer is focusable: `cmd-alt-arrows` (`pane.go`) move the keyboard
-in and out of it like a terminal pane, and clicking it takes focus; the panel border turns to the accent color
-while it holds the keyboard.
+in and out of it like a terminal pane, and clicking it takes focus; the border
+turns to the accent color while it holds the keyboard.
 Long diff lines wrap (`reviewer.wrap` toggles). Untracked files show their
 line count on every refresh, the diff opens on the file you picked last in
 the repo, and the comment box has a *Copy* button for the picked lines. *vs
@@ -125,11 +133,10 @@ main* compares against `origin/<base>` when it exists, like a pull request.
 
 Or ask the agent in your Herdr window to add
 `herdr.dev/mods/vytasgavelis/reviewer`; the steps are in Herdr's
-`AGENTS.md`. Those steps only copy the folder, so ask it to swap the
-`changes` block as above too. Reviewer's `mod.json` has `"place": "none"`
-because Herdr can't dock a new mod into a shipped layout, and in a
-personal one it would dock at the window's edge, not in the Changes
-panel's spot.
+`AGENTS.md`. Those steps only copy the folder, so ask it to copy
+`tabs-reviewer` too and swap the `tabs` block as above. Both mods have
+`"place": "none"`: Herdr can't dock a new mod into a shipped layout, and
+in a personal one it would dock at the window's edge.
 
 The mod runs `git` and `hc` (Herdr's terminal core) and reads files under
 the repo it shows. It needs nothing else installed: the send dialog is the
@@ -139,7 +146,7 @@ mod opened as an overlay of itself.
 
 The mod's version is the `version` field in `mods/reviewer/mod.json`, and
 each release is tagged `v<version>` in this repo. Installed copies carry no
-git history, so quote that field when reporting a problem. Version 0.10.0 was
+git history, so quote that field when reporting a problem. Version 0.11.0 was
 last tested on Herdr 0.1.18 (`herdr-app` 0.1.18, `herdr` 0.9.5).
 
 ## Commands and props
@@ -156,6 +163,7 @@ default):
 | `reviewer.full` | Show or fold the unchanged lines (*Full file*) |
 | `reviewer.wrap` | Turn the wrapping of long diff lines off or on |
 | `reviewer.side` | Put the file tree on the left or the right of the diff |
+| `reviewer.tab` | Move the review into a tab of its own, or back beside the pane it left |
 
 Block props: `palette` (`one-dark-pro`, `dark-plus` or `theme`),
 `font_size` (overrides the diff's size), `tree_side` (`left`, the default, or

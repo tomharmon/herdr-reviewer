@@ -21,13 +21,19 @@ Apache License, Version 2.0, reproduced in full at the end of this file.
 Those portions remain under the Apache License 2.0. The modifications to
 them are also available under the MIT License.
 
+mods/tabs-reviewer was cloned from the "tabs" mod (version 0.1.18) that
+ships with Herdr, under the same license. mods/tabs-reviewer/main.js and
+mod.json are modified versions (the Changes button opens mods/reviewer as a
+pane); its win-*.svg icons are unmodified copies.
+
 
 2. Lucide icons (ISC License, with MIT-licensed Feather-derived icons)
 ---------------------------------------------------------------------
 
 The SVG icons in mods/reviewer (changes.svg, check.svg, chevron-down.svg,
 comment.svg, copy.svg) are from Lucide (https://lucide.dev), as shipped with
-Herdr; fold-vertical.svg and unfold-vertical.svg are from Lucide's own
+Herdr; fold-vertical.svg, unfold-vertical.svg, own-tab.svg
+(square-arrow-out-up-right) and back.svg (undo-2) are from Lucide's own
 repository.
 
 ISC License

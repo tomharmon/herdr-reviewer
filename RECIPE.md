@@ -268,13 +268,11 @@ fill, `foreground` text at 13px. Top to bottom:
   is `{ "place": "none", "cloned_from": { "name": "changes", "version": "0.1.8" } }`
   plus `version`. Keep `"none"`: Herdr won't dock a new mod into a shipped
   layout, and in a personal one `"right"` docks it at the window's edge,
-  not in the Changes panel's spot. Instead the mod takes the `changes`
-  block's place in a personal layout (the repo's `scripts/install.sh` clones
-  a shipped layout as `<name>-reviewer` and swaps the block's mod; it also
-  raises the 900px `max` of the nodes holding the block to 10000. It gives
-  the terminal area no `min`: Herdr lets a px-sized panel run out of the
-  window rather than shrink it below a sibling's min, so 0.5.1's
-  `"min": 480` on those siblings is taken out again).
+  not in the Changes panel's spot. Since 0.11.0 it opens as a pane from
+  the tab bar's Changes button (`mods/tabs-reviewer`, see the end of this
+  file); the repo's `scripts/install.sh` copies both mods and swaps the
+  shown layout's `tabs` block for `tabs-reviewer` (cloning a shipped layout
+  as `<name>-reviewer` first).
   `main.js` keeps the clone's structure: `location()` keyed on the focused
   pane's `cwd` and machine, `refresh` (git `rev-parse`, `status
   --porcelain=v1 -z`, `diff --numstat`), `load` (git `diff HEAD -- path`,
@@ -421,7 +419,6 @@ fill, `foreground` text at 13px. Top to bottom:
 - The file list is a folder tree (`treeRows()`, single-child chains merged,
   folders collapse); at 900px or wider it is a 280px column right of the diff.
 - `mod.json` has `"focusable": true`: `nextCommand()` yields `"focus"` when `pane.go` lands on the panel (focus the box if open, else the root handle); a click on the root outside the inputs focuses it too.
-- A "↗" header button (reviewer panes sharing a tab with others) runs `tab.new` `{ name: "Review", mod: "reviewer" }` and then `pane.close` on its own pane (found as the focused reviewer pane in `panes()`).
 
 ## Continuous scroll and viewed (0.10.0)
 
@@ -443,3 +440,44 @@ fill, `foreground` text at 13px. Top to bottom:
 - The tree is a column on `side()`: shared `reviewer.side`, else `props.tree_side`,
   else left (`reviewer.side` toggles). Narrow views keep it above the diff.
 - `reviewer.ask` and the header's Ask ask about the file at the top.
+
+## A pane of its tab (0.11.0)
+
+- `mods/tabs-reviewer` is Herdr's `tabs` mod (0.1.18) with one change: the
+  window-wide Changes panel button is dropped from `workspace.panels` and a
+  Changes button takes its place. With `tab = focused().tab`: a reviewer pane
+  alone in the tab → set shared `reviewer.back` `{ id, at, tab }`; a reviewer
+  pane among others → `pane.close` it; a tab named for this one in shared
+  `reviewer.homes` that still holds a reviewer → `tab.select` it; else
+  `pane.split` `{ direction: "right", pane: focused pane, mod: "reviewer",
+  props: { as: "pane", beside: focused pane } }`. Lit in the first three cases.
+- A mod pane is not told its id (`props()` is only what the opener passed).
+  `here()` claims one: the focused reviewer pane no copy holds (module-level
+  `claimed` set; `pane.split` and `tab.new` focus the pane they make), else
+  the focused tab's only unclaimed one. When the shown layout has a reviewer
+  block (`content.mod === "reviewer"` anywhere in `layout()`), only copies
+  with `props.as === "pane"` claim. On a claim, an unnamed pane is renamed
+  "Changes" (`pane.rename`), which Herdr's pane header shows.
+- In a pane the root drops its rounded border and focus ring (the pane draws
+  them), the toolbar loses its "Changes" title (38px high, 10px sides).
+- `location()` in a pane: the cwd of the focused pane if it is in the
+  reviewer's tab, else the last one used (`lastPane`), else `props.beside`,
+  else `props.home.beside`, else any pane of the tab with a cwd; the machine is
+  the shown space's. Outside a pane, the focused pane's as before. `key()` is
+  `JSON.stringify(this.location())`.
+- The toolbar's tab toggle (`tabToggle`, also `reviewer.tab`): beside other
+  panes it reads "Own tab" and runs `tab.new { name: "Review", mod:
+  "reviewer", props: { ...props, as: "pane", home: { tab, beside } } }` then
+  `pane.close` on its pane (`beside` is `props.beside` if still in the tab,
+  else another pane there). Alone with a live `props.home` it reads "Back to
+  ‹tab name›" ("Back to tab N" for unnamed, "Back" when long): `tab.select`
+  home, `pane.split right` of `home.beside` (else the focused or first pane
+  there) with `props.beside`, then `tab.close` its own tab. If the home tab
+  already has a reviewer it only selects it; if home is gone the button is
+  hidden and a `reviewer.back` request just closes the tab.
+- Before either move `keepPlace()` stores the top file as the repo's
+  `reviewer.last`, so the new copy opens there; `scrollToFile` scrolls the
+  file's header to the top (`scroll_to_item(i, "top")`).
+- Each render, a copy alone in its tab with a home writes
+  `reviewer.homes[tab] = home` (dropping tabs that are gone), and answers a
+  `reviewer.back` naming its tab (newer than `OPEN_TTL`) with `goBack()` once.
