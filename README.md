@@ -101,6 +101,9 @@ panel (a block with the id `panel`, as in the shipped layouts).
 
 The changed files show as a folder tree (single-child folder chains are one
 row); in a view 900px wide or more the list is a column beside the diff.
+Reviewer is focusable: `cmd-alt-arrows` (`pane.go`) move the keyboard
+in and out of it like a terminal pane, and clicking it takes focus; the panel border turns to the accent color
+while it holds the keyboard.
 Long diff lines wrap (`reviewer.wrap` toggles). Untracked files show their
 line count on every refresh, the diff opens on the file you picked last in
 the repo, and the comment box has a *Copy* button for the picked lines. *vs
@@ -122,7 +125,7 @@ mod opened as an overlay of itself.
 
 The mod's version is the `version` field in `mods/reviewer/mod.json`, and
 each release is tagged `v<version>` in this repo. Installed copies carry no
-git history, so quote that field when reporting a problem. Version 0.8.3 was
+git history, so quote that field when reporting a problem. Version 0.8.5 was
 last tested on Herdr 0.1.18 (`herdr-app` 0.1.18, `herdr` 0.9.5).
 
 ## Commands and props
