@@ -105,6 +105,14 @@ Changes button run that `pane.split` (and `pane.close` on the tab's reviewer
 pane when it is open). A ↗ button in the header of a reviewer pane pops it
 out into a tab of its own (it shows when the tab has other panes too).
 
+All changed files scroll in one list, like a GitHub or GitLab review: each
+file has a header (click it to fold the file), and the tree jumps to a file.
+Tick a file's checkbox in the tree, or press *Viewed* in the bar above the
+diff (it names the file at the top), to mark it viewed: its diff folds to the
+header, and a folder whose files are all viewed folds in the tree. A viewed
+mark is kept with the file's diff and drops by itself when that diff
+changes. Marks are per repo and scope.
+
 The changed files show as a folder tree (single-child folder chains are one
 row); in a view 900px wide or more the list is a column beside the diff.
 Reviewer is focusable: `cmd-alt-arrows` (`pane.go`) move the keyboard
@@ -131,7 +139,7 @@ mod opened as an overlay of itself.
 
 The mod's version is the `version` field in `mods/reviewer/mod.json`, and
 each release is tagged `v<version>` in this repo. Installed copies carry no
-git history, so quote that field when reporting a problem. Version 0.9.2 was
+git history, so quote that field when reporting a problem. Version 0.10.0 was
 last tested on Herdr 0.1.18 (`herdr-app` 0.1.18, `herdr` 0.9.5).
 
 ## Commands and props
@@ -147,9 +155,11 @@ default):
 | `reviewer.scope` | Cycle Uncommitted, Last commit and vs main |
 | `reviewer.full` | Show or fold the unchanged lines (*Full file*) |
 | `reviewer.wrap` | Turn the wrapping of long diff lines off or on |
+| `reviewer.side` | Put the file tree on the left or the right of the diff |
 
 Block props: `palette` (`one-dark-pro`, `dark-plus` or `theme`),
-`font_size` (overrides the diff's size), `base` (the branch *vs main*
+`font_size` (overrides the diff's size), `tree_side` (`left`, the default, or
+`right`: where the file tree sits in a wide view), `base` (the branch *vs main*
 compares against; default `origin/HEAD`, else `main`, else `master`; the
 ref used is `origin/<base>` when that exists, else the local branch).
 

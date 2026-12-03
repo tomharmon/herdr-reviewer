@@ -422,3 +422,24 @@ fill, `foreground` text at 13px. Top to bottom:
   folders collapse); at 900px or wider it is a 280px column right of the diff.
 - `mod.json` has `"focusable": true`: `nextCommand()` yields `"focus"` when `pane.go` lands on the panel (focus the box if open, else the root handle); a click on the root outside the inputs focuses it too.
 - A "↗" header button (reviewer panes sharing a tab with others) runs `tab.new` `{ name: "Review", mod: "reviewer" }` and then `pane.close` on its own pane (found as the focused reviewer pane in `panes()`).
+
+## Continuous scroll and viewed (0.10.0)
+
+- Every changed file's diff is read (`loadAll`: one `git diff <range> --no-renames`
+  cut by path with `splitDiff`, untracked files read; at most `MAX_DOCS` files;
+  a file whose diff text hash is unchanged is left alone) into `this.docs`
+  (path -> `{ lines, rows, gaps, index, raw, fp, unfolded }`). `rebuild()`
+  makes one list: per file a header item (`h:<path>`), whole-file comments, the
+  rows (`r:<i>:<path>`), folds (`f:<gap>:<path>`) and comments (`c:<id>`). Files
+  scroll in tree order (`ordered()`). A list row can hold one click only (a
+  handler inside the renderer throws), so the header click folds the file; the
+  Viewed button is in a bar above the list for `topFile()` (the file at the
+  scroll offset, polled every 300 ms), and a checkbox sits in each tree row.
+- Viewed: shared `reviewer.viewed` (`machine:root:scope` -> { path: fp }), fp =
+  hash of the file's diff text. `isViewed` is true while the diff still hashes to
+  the mark; `setDoc` drops a stale one. A viewed file is folded unless opened
+  (`expanded`); `folded` holds hand-folded ones. In the tree a folder whose files
+  are all viewed is closed unless `openDirs` has it.
+- The tree is a column on `side()`: shared `reviewer.side`, else `props.tree_side`,
+  else left (`reviewer.side` toggles). Narrow views keep it above the diff.
+- `reviewer.ask` and the header's Ask ask about the file at the top.
