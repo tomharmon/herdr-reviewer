@@ -37,7 +37,7 @@
 //          base: the branch reviews are against (default: origin/HEAD, else main, else master) }.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, Scrollbar, v_virtual_list, VirtualListScrollHandle, Popover } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, nextCommand, props, shared, setShared } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, nextCommand, props, shared, setShared, closeOverlay } from "herdr";
 import { tokenize, languageOf } from "./highlight.js";
 import { ask } from "./ask.js";
 import { palette } from "./palette.js";
@@ -51,13 +51,15 @@ function location() {
 }
 const key = () => JSON.stringify(location());
 const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
-const NONE = "#00000000", SENT = "reviewer.sent", DRAFTS = "reviewer.drafts", SCOPE = "reviewer.scope";
+const NONE = "#00000000", SENT = "reviewer.sent", DRAFTS = "reviewer.drafts", SCOPE = "reviewer.scope", LAST = "reviewer.last";
 // The review scopes, in picker order; "commit" (one picked commit vs its
 // parent) is chosen from the log, not cycled. A scope's id is its name, or
 // "commit:<sha>" for a picked commit: the id keys the remembered scope and the drafts.
 const SCOPES = ["work", "last", "branch"];
 const LOG_SIZE = 100;
-const OPEN = "reviewer.open", OPEN_TTL = 30_000, FULL = "reviewer.full";
+// From this width the file list is a column beside the diff, not a strip above it.
+const WIDE = 900, LIST_WIDTH = 280;
+const OPEN = "reviewer.open", OPEN_TTL = 30_000, FULL = "reviewer.full", WRAP = "reviewer.wrap";
 // Diff lines shown at most; with the unchanged lines filled in, file lines at
 // most (a bigger file shows its hunks only). A fold this short is just shown.
 const DIFF_LINES = 1500, FILE_LINES = 30000, FILE_BYTES = 2_000_000, SHORT_GAP = 2;
@@ -97,8 +99,9 @@ function diffRows(lines, lang) {
     else row = { kind: "", text: line };
     if (kind !== "=") inGap = false;
     row.hunk = kind === "=" ? -1 : hunk;
+    row.code = row.kind ? line.slice(1) : "";
     const removed = kind === "-", t = tokenize(row.text.replace(/\t/g, "    "), lang, removed ? oldState : state);
-    row.spans = t.spans;
+    row.spans = t.spans; row.len = t.spans.reduce((n, sp) => n + sp.text.length, 0);
     if (removed) oldState = t.state; else if (row.kind) state = t.state;
     return row;
   });
@@ -135,9 +138,11 @@ export default class Changes extends View {
   init(_props, cx) {
     // Opened as the send dialog (ask.js): this copy is the dialog, nothing else.
     if (props()?.dialog) { this.dialog = Object.create(Dialog.prototype); this.dialog.init(_props, cx); return; }
+    // Opened with mod.open as a dialog: no commit bar, closes itself once something is sent.
+    this.overlay = props()?.overlay ?? null;
     this.files = []; this.rows = []; this.index = new Map(); this.items = []; this.sizes = []; this.diffWidth = 0; this.gutter = 30; this.message = "";
     this.comments = []; this.composer = null; this.handle = cx.focus_handle(); this.scroll = VirtualListScrollHandle.new();
-    this.fontSize = codeSize(); this.row = rowOf(this.fontSize); this.unfolded = new Set();
+    this.fontSize = codeSize(); this.row = rowOf(this.fontSize); this.unfolded = new Set(); this.collapsed = new Set();
     this.scope = "work"; this.sha = null; this.scopeInfo = null; this.choosingScope = false; this.range = ["HEAD"]; this.log = null;
     this.input = InputState.new({ placeholder: "Commit message" });
     this.input.on("change", (_e, cx) => {
@@ -164,6 +169,7 @@ export default class Changes extends View {
         else if (c === "clear") this.setComments([], cx);
         else if (c === "scope") this.cycleScope(cx);
         else if (c === "full") this.toggleFull(cx);
+        else if (c === "wrap") this.toggleWrap(cx);
         cx.notify();
       }
     });
@@ -206,11 +212,11 @@ export default class Changes extends View {
         const hasHead = head.code === 0;
         // The scope in use (remembered per repo), and what this repo offers.
         // A request for a commit (`ref`) picks that commit's scope, as a click in the list would.
-        const scopeKey = `${on ?? ""}:${root}`, requested = this.requestedFile(request, root, on);
+        const scopeKey = this.repoKey(root, on), requested = this.requestedFile(request, root, on);
         let wanted = null, refNote = null;
         if (requested !== null && typeof request.ref === "string" && request.ref) {
           const r = hasHead && !request.ref.startsWith("-") ? await git(["rev-parse", "--verify", "-q", `${request.ref}^{commit}`]) : null;
-          if (r?.code === 0) { wanted = r.stdout.trim(); setShared(SCOPE, { ...(shared(SCOPE) ?? {}), [scopeKey]: `commit:${wanted}` }); }
+          if (r?.code === 0) { wanted = r.stdout.trim(); this.remember(SCOPE, `commit:${wanted}`, root, on); }
           else refNote = `Requested commit ${request.ref} isn't in this repo.`;
         }
         const remembered = (shared(SCOPE) ?? {})[scopeKey];
@@ -258,6 +264,7 @@ export default class Changes extends View {
           const stat = stats[path] ?? { add: 0, del: 0 };
           files.push({ path, status: s, fresh, ...stat });
         }
+        await this.countUntracked(files, root, on);
         if (key() !== context) return;
         if (root !== this.root || scope !== this.scope || sha !== this.sha || range.join(" ") !== this.range.join(" ")) { this.setLines([]); }
         const changedSet = root !== this.root || scope !== this.scope || sha !== this.sha;
@@ -270,6 +277,7 @@ export default class Changes extends View {
           // "": the repo itself, no file to select.
           if (requested !== "") {
             this.open = files.some(f => f.path === requested) ? requested : null;
+            if (this.open) this.remember(LAST, this.open, root, on);
             this.closed = !this.open; this.composer = null; this.note_ = this.open ? null : "Requested file has no diff in this scope (or is outside the first 1,000 files).";
             this.setLines([]);
             if (this.open) this.scroll.scroll_to_item(0);
@@ -278,8 +286,8 @@ export default class Changes extends View {
           if (shared(OPEN)?.id === request.id) setShared(OPEN, null);
         }
         if (this.open && !files.some((f) => f.path === this.open)) { this.open = null; this.setLines([]); }
-        // The first file's diff shows until you pick another.
-        if (!this.open && !this.closed && files.length) this.open = files[0].path;
+        // The file picked last in this repo opens again, else the first one.
+        if (!this.open && !this.closed && files.length) { const last = (shared(LAST) ?? {})[scopeKey]; this.open = files.some((f) => f.path === last) ? last : files[0].path; }
         if (this.open) {
           try { await this.load(this.open, context); }
           catch { if (key() === context) this.setLines(["Cannot preview this diff (too large or unreadable)"]); }
@@ -287,6 +295,25 @@ export default class Changes extends View {
       } catch (e) { if (key() === context) this.error = String(e); }
       finally { this.loading = false; cx.notify(); }
     });
+  }
+
+  // Untracked files have no numstat line: count their lines with one
+  // `grep -c` per refresh (a last line without a newline counts, binary files
+  // are skipped). Exit 1 (only empty files) and 2 (a file deleted since the
+  // status) still print usable counts. Without grep (Windows) the lines are
+  // counted when the file is opened.
+  async countUntracked(files, root, on) {
+    const fresh = files.filter((f) => f.fresh);
+    if (!fresh.length || (!on && /^[A-Za-z]:[\\/]/.test(root))) return;
+    for (let i = 0; i < fresh.length; i += 200) {
+      const chunk = fresh.slice(i, i + 200), byPath = new Map(chunk.map((f) => [f.path, f]));
+      const r = await exec("grep", ["-cHI", "", "--", ...chunk.map((f) => f.path)], { cwd: root, on }).catch(() => null);
+      if (!r || r.code > 2) continue;
+      for (const line of r.stdout.split("\n")) {
+        const at = line.lastIndexOf(":"), f = byPath.get(line.slice(0, at));
+        if (f && at > 0) f.add = Number(line.slice(at + 1)) || 0;
+      }
+    }
   }
 
   // A request's path relative to the repo `root` on machine `on` ("" for the
@@ -304,6 +331,10 @@ export default class Changes extends View {
   stale(request) {
     return typeof request?.id !== "string" || !request.id || typeof request.at !== "number" || Date.now() - request.at > OPEN_TTL;
   }
+
+  // The per-repo shared maps (scope, last file) are keyed by machine and repo root.
+  repoKey(root = this.root, on = this.on) { return `${on ?? ""}:${root}`; }
+  remember(name, value, root = this.root, on = this.on) { setShared(name, { ...(shared(name) ?? {}), [this.repoKey(root, on)]: value }); }
 
   // The shown scope's id: its name, or "commit:<sha>" for a picked commit.
   scopeId(scope = this.scope, sha = this.sha) { return scope === "commit" ? `commit:${sha}` : scope; }
@@ -325,10 +356,13 @@ export default class Changes extends View {
     const branch = await out(["rev-parse", "--abbrev-ref", "HEAD"]);
     let base = typeof props()?.base === "string" ? props().base : null;
     if (!base) { const h = await out(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]); if (h) base = h.replace(/^refs\/remotes\/origin\//, ""); }
-    if (!base) for (const b of ["main", "master"]) { if (await out(["rev-parse", "--verify", "-q", `refs/heads/${b}`]) !== null) { base = b; break; } }
-    let merge = null;
+    const has = async (ref) => (await out(["rev-parse", "--verify", "-q", ref])) !== null;
+    if (!base) for (const b of ["main", "master"]) { if (await has(`refs/remotes/origin/${b}`) || await has(`refs/heads/${b}`)) { base = b; break; } }
+    // Compared the way a pull request is: against origin/<base> when it exists
+    // (a local base that is never pulled falls behind), else the local branch.
+    let merge = null, baseRef = base;
     if (base && branch !== base) {
-      const baseRef = (await out(["rev-parse", "--verify", "-q", `refs/heads/${base}`])) !== null ? base : `origin/${base}`;
+      baseRef = await has(`refs/remotes/origin/${base}`) ? `origin/${base}` : base;
       merge = await out(["merge-base", baseRef, "HEAD"]);
       if (merge && (await out(["rev-parse", "HEAD"])) === merge) merge = null;
     }
@@ -344,17 +378,17 @@ export default class Changes extends View {
         if (parent) commit = { sha: full, short, subject: title, parent };
       }
     }
-    return { branch, base, merge, last, subject, commit };
+    return { branch, base, baseRef, merge, last, subject, commit };
   }
 
   // The scope's name for the header and the submit message.
   scopeLabel(scope = this.scope) {
     const i = this.scopeInfo ?? {};
-    return scope === "branch" ? `vs ${i.base}` : scope === "last" ? "Last commit" : scope === "commit" ? `Commit ${i.commit?.short ?? ""}` : "Uncommitted";
+    return scope === "branch" ? `vs ${i.baseRef ?? i.base}` : scope === "last" ? "Last commit" : scope === "commit" ? `Commit ${i.commit?.short ?? ""}` : "Uncommitted";
   }
   scopeWords() {
     const i = this.scopeInfo ?? {};
-    return this.scope === "branch" ? `all changes on branch ${i.branch} since it left ${i.base} (merge base ${(i.merge ?? "").slice(0, 7)}), committed or not`
+    return this.scope === "branch" ? `all changes on branch ${i.branch} since it left ${i.baseRef ?? i.base} (merge base ${(i.merge ?? "").slice(0, 7)}), committed or not`
       : this.scope === "last" ? `the last commit (${i.last}${i.subject ? `, "${i.subject}"` : ""}) plus the uncommitted changes`
       : this.scope === "commit" ? `commit ${i.commit?.short}${i.commit?.subject ? ` ("${i.commit.subject}")` : ""} on its own, against its parent`
       : "uncommitted changes";
@@ -363,7 +397,7 @@ export default class Changes extends View {
   setScope(scope, cx, sha = null) {
     const id = this.scopeId(scope, sha);
     if (!this.root || id === this.scopeId()) { this.choosingScope = false; cx.notify(); return; }
-    const all = { ...(shared(SCOPE) ?? {}) }; all[`${this.on ?? ""}:${this.root}`] = id; setShared(SCOPE, all);
+    this.remember(SCOPE, id);
     this.scope = scope; this.sha = sha; this.choosingScope = false; this.composer = null; this.setLines([]);
     this.comments = this.loadDrafts(id); this.rebuild();
     this.refresh(cx); cx.notify();
@@ -437,7 +471,7 @@ export default class Changes extends View {
   measure() {
     const ch = charOf(this.fontSize), digits = String(Math.max(0, ...this.rows.map((r) => r.number ?? 0))).length;
     this.gutter = Math.max(30, Math.ceil(digits * ch + 10));
-    this.diffWidth = Math.max(300, ...(this.lines ?? []).map((line) => Math.ceil(line.length * ch) + this.gutter + 36));
+    this.diffWidth = this.wrapOn() ? 0 : Math.max(300, ...(this.lines ?? []).map((line) => Math.ceil(line.length * ch) + this.gutter + 36));
     this.rebuild();
   }
 
@@ -450,6 +484,15 @@ export default class Changes extends View {
     return this.full() || this.unfolded.has(g) || (this.gaps[g]?.length ?? 0) <= SHORT_GAP || keep.has(g);
   }
   full() { return shared(FULL) === true; }
+  // Wrapping long diff lines is on unless turned off (shared, so every copy follows).
+  wrapOn() { return shared(WRAP) !== false; }
+  toggleWrap(cx) { setShared(WRAP, !this.wrapOn()); this.rebuild(); cx.notify(); }
+  // The width in layout pixels: the size event reports screen pixels, which zoom scales.
+  layoutWidth() { return (this.size?.width ?? 368) / (Number(settings().zoom) || 1); }
+  // Characters that fit on a wrapped line, after the gutter, the sign column and the margins.
+  cols() { return Math.max(20, Math.floor((this.layoutWidth() - this.gutter - 16 - 24) / charOf(this.fontSize))); }
+  // How many visual lines a row takes: one unless wrapping is on and it is a code row too long for `cols`.
+  rowLines(r, cols) { return this.wrapOn() && r.kind && r.kind !== "@" ? Math.max(1, Math.ceil(r.len / cols)) : 1; }
   toggleFull(cx) { setShared(FULL, !this.full()); this.unfolded = new Set(); this.rebuild(); cx.notify(); }
   unfold(g, cx) { this.unfolded.add(g); this.rebuild(); cx.notify(); }
 
@@ -464,9 +507,9 @@ export default class Changes extends View {
     const target = this.target();
     if (target) reach(target.from, target.to);
     const items = [];
-    this.builtFull = this.full();
+    this.builtFull = this.full(); this.builtWrap = this.wrapOn(); this.builtCols = this.cols();
     this.rows.forEach((r, i) => {
-      if (r.gap === undefined || this.shown(r.gap, keep)) items.push({ key: `r:${i}`, kind: "row", i, height: this.row });
+      if (r.gap === undefined || this.shown(r.gap, keep)) items.push({ key: `r:${i}`, kind: "row", i, height: this.row * this.rowLines(r, this.builtCols) });
       else if (this.gaps[r.gap][0] === i) items.push({ key: `f:${r.gap}`, kind: "fold", gap: r.gap, count: this.gaps[r.gap].length, height: this.row });
     });
     const under = new Map(), editing = this.composer?.editing ?? null;
@@ -485,7 +528,7 @@ export default class Changes extends View {
   }
 
   commentHeight(text) {
-    const cpl = Math.max(24, Math.floor(((this.size?.width ?? 368) - 90) / charOf(this.fontSize)));
+    const cpl = Math.max(24, Math.floor((this.layoutWidth() - 90) / charOf(this.fontSize)));
     const lines = text.split("\n").reduce((n, l) => n + Math.max(1, Math.ceil(l.length / cpl)), 0);
     return 44 + lines * Math.round(this.fontSize * 1.45);
   }
@@ -573,6 +616,17 @@ export default class Changes extends View {
     this.closeComposer(cx);
   }
 
+  // The code of the target rows, without hunk headers, numbers or signs, onto the clipboard.
+  copyTarget(cx) {
+    const t = this.target();
+    if (!t) return;
+    try { cx.write_to_clipboard(this.rows.slice(t.from, t.to + 1).filter((r) => r.kind && r.kind !== "@").map((r) => r.code).join("\n")); }
+    catch (e) { this.note_ = `Copy failed: ${e}`; cx.notify(); return; }
+    this.copied = true; cx.notify();
+    const token = this.copied = Date.now();
+    cx.timer.after(1500, (cx) => { if (this.copied === token) { this.copied = false; cx.notify(); } });
+  }
+
   deleteComment(cx) {
     const id = this.composer?.editing;
     if (id) this.setComments(this.comments.filter((c) => c.id !== id));
@@ -603,7 +657,12 @@ export default class Changes extends View {
     const rows = (indexes ? indexes.sort((a, b) => a - b).map((i) => this.rows[i]) : this.rows.filter((r) => r.gap === undefined)).filter(Boolean).slice(0, 400);
     const span = this.span(rows), title = `${this.open}${span ? `:${span.replace(/^(removed )?lines? /, "")}` : ""}`;
     const head = indexes ? `In ${this.where(this.open)}, ${span || "these lines"} of the diff (${this.scopeWords()}; new-file line numbers; - lines are removed):` : `The diff of ${this.where(this.open)} (${this.scopeWords()}):`;
-    cx.spawn(async (cx) => { try { await ask({ title, context: `${head}\n${this.quote(rows)}` }); } catch (e) { this.note_ = `Ask failed: ${e}`; } cx.notify(); });
+    const pending = this.expect(null);
+    cx.spawn(async (cx) => {
+      try { const r = await ask({ title, context: `${head}\n${this.quote(rows)}`, sent: SENT, id: pending.id }); if (r === "sent") this.sentDone(pending, cx); else if (r === "none") this.pending = null; }
+      catch (e) { this.note_ = `Ask failed: ${e}`; this.pending = null; }
+      cx.notify();
+    });
   }
 
   // Every comment, with its lines, as one review message.
@@ -624,12 +683,28 @@ export default class Changes extends View {
     });
     const n = list.length, title = `Review · ${n} comment${n > 1 ? "s" : ""}`;
     const context = `Code review of ${this.root}${this.on ? ` (on ${this.on})` : ""}: ${this.scopeWords()}. ${n} comment${n > 1 ? "s" : ""}. Line numbers are new-file numbers; "-" lines are removed.\n\n${parts.join("\n\n")}`;
-    this.submitting = Date.now();
+    const pending = this.expect(this.draftKey());
     cx.spawn(async (cx) => {
-      try { const r = await ask({ title, context, sent: SENT }); if (r === "sent") this.setComments([], cx); else if (r === "none") this.submitting = null; }
-      catch (e) { this.note_ = `Submit failed: ${e}`; this.submitting = null; }
+      try { const r = await ask({ title, context, sent: SENT, id: pending.id }); if (r === "sent") this.sentDone(pending, cx); else if (r === "none") this.pending = null; }
+      catch (e) { this.note_ = `Submit failed: ${e}`; this.pending = null; }
       cx.notify();
     });
+  }
+
+  // A send this panel started and is waiting on: each carries a unique id the
+  // dialog writes back into shared SENT, so only this send's drafts are dropped
+  // (`drafts`: their draft key, null for a question).
+  expect(drafts) { return this.pending = { id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, drafts }; }
+  // It went out: drop the drafts it carried, close the dialog this panel is.
+  sentDone(p, cx) {
+    if (this.pending !== p) return;
+    this.pending = null;
+    if (p.drafts) {
+      const drafts = { ...(shared(DRAFTS) ?? {}) }; delete drafts[p.drafts]; setShared(DRAFTS, drafts);
+      if (p.drafts === this.draftKey()) { this.comments = []; this.composer = null; this.rebuild(); }
+    }
+    cx.notify();
+    if (this.overlay) closeOverlay(this.overlay);
   }
 
   commit(cx) {
@@ -656,7 +731,7 @@ export default class Changes extends View {
     const options = [
       { scope: "work", label: "Uncommitted", detail: "working tree vs HEAD", ok: true },
       { scope: "last", label: "Last commit", detail: i.last ? `${i.last}${i.subject ? ` · ${i.subject}` : ""}, plus uncommitted` : "HEAD has no parent", ok: Boolean(i.last) },
-      { scope: "branch", label: i.base ? `vs ${i.base}` : "vs base branch", detail: i.merge ? `everything on ${i.branch} since it left ${i.base}` : i.base ? `on ${i.base} itself` : "no main or master branch", ok: Boolean(i.merge) },
+      { scope: "branch", label: i.base ? `vs ${i.baseRef ?? i.base}` : "vs base branch", detail: i.merge ? `everything on ${i.branch} since it left ${i.baseRef ?? i.base}` : i.base ? `on ${i.base} itself` : "no main or master branch", ok: Boolean(i.merge) },
     ];
     const box = h_flex().id("scope-box").h(24).px(8).gap(6).items_center().rounded(6).border_1().border_color(this.choosingScope ? t.accent : t.border).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover))
       .tooltip("What is reviewed: the uncommitted changes, the last commit, the whole branch, or one commit").child(div().text_size(12).child(this.scopeLabel())).child(svg("mods/reviewer/chevron-down.svg").size(11).text_color(t.dim));
@@ -682,8 +757,36 @@ export default class Changes extends View {
           .children(commits)));
   }
 
+  wideList() { return this.layoutWidth() >= WIDE; }
+
+  // The changed files as a folder tree, flattened to the rows shown: folders
+  // (a chain of single-child folders is one row, "a/b/c") and the files in
+  // them, indented by depth. A collapsed folder hides what is under it.
+  treeRows() {
+    const root = { dirs: new Map(), files: [] };
+    for (const f of this.files) {
+      const parts = f.path.split("/"); let node = root;
+      for (const d of parts.slice(0, -1)) { if (!node.dirs.has(d)) node.dirs.set(d, { dirs: new Map(), files: [] }); node = node.dirs.get(d); }
+      node.files.push({ f, name: parts[parts.length - 1] });
+    }
+    const out = [], count = (n) => n.files.length + [...n.dirs.values()].reduce((c, d) => c + count(d), 0);
+    const walk = (node, prefix, depth) => {
+      for (const [name, dir0] of [...node.dirs].sort((a, b) => a[0].localeCompare(b[0]))) {
+        let dir = dir0, label = name, path = prefix + name;
+        while (dir.files.length === 0 && dir.dirs.size === 1) { const [n, d] = [...dir.dirs][0]; label += "/" + n; path += "/" + n; dir = d; }
+        const closed = this.collapsed.has(path);
+        out.push({ dir: true, path, label, depth, closed, count: count(dir) });
+        if (!closed) walk(dir, path + "/", depth + 1);
+      }
+      for (const x of node.files.sort((a, b) => a.name.localeCompare(b.name))) out.push({ dir: false, f: x.f, name: x.name, depth });
+    };
+    walk(root, "", 0);
+    return out;
+  }
+  toggleDir(path, cx) { if (!this.collapsed.delete(path)) this.collapsed.add(path); cx.notify(); }
+
   // A panel under 600px has no room for a column beside the diff.
-  narrow() { return (this.size?.width ?? 368) < 600; }
+  narrow() { return this.layoutWidth() < 600; }
 
   // The comment box: title, the lines it is about, the textarea, Add / Cancel / Delete.
   // `docked`: a strip under the diff (narrow panel) instead of a 300px card over its top-right.
@@ -698,7 +801,7 @@ export default class Changes extends View {
     const link = (id, label, color, action, tip) => div().id(id).h(26).px(7).flex().items_center().rounded(6).text_size(11).text_color(color).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(stop(action)).tooltip(tip).child(label);
     return v_flex().id("comment-box").flex_none().gap(8).p(10).text_size(12).when(docked, (e) => e.bg(t.surface))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_mouse_up("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => cx.stop_propagation())
-      .when(!docked, (e) => e.absolute().top(12).right(14).w(300).rounded(10).border_1().border_color(t.border).bg(t.surface + "eb").shadow_lg())
+      .when(!docked, (e) => e.absolute().top(12).right(this.wideList() ? LIST_WIDTH + 28 : 14).w(300).rounded(10).border_1().border_color(t.border).bg(t.surface + "eb").shadow_lg())
       .when(docked, (e) => e.w_full().border_t(1).border_color(t.border))
       .child(h_flex().items_center().gap(6)
         .child(div().font_semibold().child(editing ? "Edit comment" : "Comment"))
@@ -713,11 +816,12 @@ export default class Changes extends View {
       .child(h_flex().items_center().gap(6).flex_wrap()
         .child(button("comment-add", editing ? "Save" : "Add comment", true, (_e, cx) => this.addComment(cx), "Enter"))
         .child(link("comment-cancel", "Cancel", t.dim, (_e, cx) => this.closeComposer(cx), "Esc"))
+        .when(Boolean(target) && !c.whole, (e) => e.child(link("comment-copy", this.copied ? "Copied" : "Copy", this.copied ? t.accent : t.dim, (_e, cx) => this.copyTarget(cx), "Copy these lines")))
         .when(editing, (e) => e.child(div().flex_1()).child(link("comment-delete", "Delete", t.ansi1, (_e, cx) => this.deleteComment(cx), "Remove this comment from the review"))));
   }
 
   item(it, t, colors, target, commented) {
-    const width = (this.size?.width ?? 368) - 60;
+    const width = this.layoutWidth() - 60;
     if (it.kind === "comment") {
       const span = it.whole ? "whole file" : it.from === it.to ? `line ${this.rows[it.from].number}` : `lines ${this.rows[it.from].number}–${this.rows[it.to].number}`;
       return div().w_full().h(it.height).flex_none().pl(42).pr(12).py(4).cursor_pointer()
@@ -739,12 +843,29 @@ export default class Changes extends View {
     // Added and removed rows get a clear tint (stronger when targeted), a
     // colored sign column and a tinted gutter, like a GitHub diff.
     const tint = kind === "+" ? colors.added : kind === "-" ? colors.removed : null;
-    return h_flex().w_full().h(this.row).flex_none().cursor_pointer().border_l(2).border_color(on ? t.accent : mark ? t.accent + "66" : NONE)
+    // Wrapped, a long line is cut into visual lines of `cols` characters; the number and sign sit on the first.
+    const lines = this.rowLines(this.rows[i], this.builtCols), visual = lines > 1 ? this.wrapSpans(spans, this.builtCols) : [spans];
+    const code = (list) => h_flex().whitespace_nowrap().children(list.map((s) => s.cls ? div().text_color(colors[s.cls] ?? t.foreground).child(s.text) : div().child(s.text)));
+    return h_flex().w_full().h(it.height).flex_none().cursor_pointer().border_l(2).border_color(on ? t.accent : mark ? t.accent + "66" : NONE)
       .when(Boolean(tint), (e) => e.bg(tint + (on ? "5c" : "30")))
       .when(!tint && on, (e) => e.bg(t.selected))
       .child(div().w(this.gutter).flex_none().text_right().pr(4).when(Boolean(tint), (e) => e.bg(tint + "26")).text_color(on ? t.foreground : tint ? t.foreground + "cc" : t.dim).child(number === undefined ? "" : String(number)))
       .child(div().w(16).flex_none().text_center().font_bold().text_color(tint ?? NONE).child(kind === "+" ? "+" : kind === "-" ? "−" : " "))
-      .child(h_flex().flex_1().min_w(0).whitespace_nowrap().children(spans.map((s) => s.cls ? div().text_color(colors[s.cls] ?? t.foreground).child(s.text) : div().child(s.text))));
+      .child(lines > 1 ? v_flex().flex_1().min_w(0).children(visual.map((l) => div().h(this.row).flex_none().child(code(l)))) : h_flex().flex_1().min_w(0).whitespace_nowrap().children(spans.map((s) => s.cls ? div().text_color(colors[s.cls] ?? t.foreground).child(s.text) : div().child(s.text))));
+  }
+
+  // Spans cut into lines of at most `cols` characters, splitting a span where it crosses the edge.
+  wrapSpans(spans, cols) {
+    const lines = [[]]; let used = 0;
+    for (const sp of spans) {
+      let text = sp.text;
+      while (text.length) {
+        if (used === cols) { lines.push([]); used = 0; }
+        const part = text.slice(0, cols - used);
+        lines[lines.length - 1].push({ text: part, cls: sp.cls }); used += part.length; text = text.slice(part.length);
+      }
+    }
+    return lines;
   }
 
   render(cx) {
@@ -755,16 +876,16 @@ export default class Changes extends View {
     const size = codeSize();
     if (size !== this.fontSize) { this.fontSize = size; this.row = rowOf(size); this.measure(); }
     // "Full file" may have been switched in another copy of the panel.
-    else if (this.full() !== this.builtFull) this.rebuild();
+    else if (this.full() !== this.builtFull || this.wrapOn() !== this.builtWrap) { if (this.wrapOn() !== this.builtWrap) this.measure(); else this.rebuild(); }
     // The dialog reports a sent review through a shared key; the draft goes.
-    const sentAt = shared(SENT);
-    if (this.submitting && typeof sentAt === "number" && sentAt >= this.submitting) { this.submitting = null; cx.timer.after(1, (cx) => this.setComments([], cx)); }
+    const sent = shared(SENT), p = this.pending;
+    if (p && sent?.id === p.id) cx.timer.after(1, (cx) => this.sentDone(p, cx));
     const t = theme(), colors = palette(props()?.palette, t), add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
     const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
     const target = this.target(), n = this.comments.length, canAsk = Boolean(this.open && this.rows.length);
     const commented = new Set();
     for (const it of this.items) if (it.kind === "comment") for (let j = it.from; j <= it.to; j++) commented.add(j);
-    const perFile = {};
+    const wide = this.wideList(), perFile = {};
     for (const c of this.comments) perFile[c.path] = (perFile[c.path] ?? 0) + 1;
     const button = (id, label, primary, action) => div().id(id).h(24).px(10).flex().items_center().rounded(6).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground).text_size(12).font_medium().cursor_pointer().hover((s) => s.opacity(0.88)).on_click(action).child(label);
     const link = (id, label, action) => div().id(id).h(24).px(8).flex().items_center().rounded(6).text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(action).child(label);
@@ -773,6 +894,7 @@ export default class Changes extends View {
       .on_key_down((e, cx) => {
         if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
         else if (e.key === "escape" && this.composer) { this.closeComposer(cx); cx.stop_propagation(); }
+        else if (e.key === "escape" && this.overlay) { closeOverlay(this.overlay); cx.stop_propagation(); }
         else if (e.key === "enter" && (e.modifiers?.platform || e.modifiers?.control) && this.composer) { this.addComment(cx); cx.stop_propagation(); }
       })
       .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
@@ -787,21 +909,7 @@ export default class Changes extends View {
         .child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`))
         .when(n > 0, (e) => e.child(link("review-discard", "Discard", (_e, cx) => this.setComments([], cx))).child(button("review-submit", `Submit review · ${n}`, true, (_e, cx) => this.submit(cx))))
         .when(n === 0 && canAsk, (e) => e.child(button("ask", "Ask about diff", false, (_e, cx) => this.askAbout(null, cx)))))
-      .child(v_flex().id("changes-list").flex_none().h(Math.min(200, Math.max(44, this.files.length * 28 + 12))).overflow_y_scrollbar().p(6).border_b(1).border_color(t.border).children(this.files.map((f) => {
-        const parts = f.path.split("/"), name = parts.pop(), k = perFile[f.path];
-        return h_flex().id(`change-${f.path}`).h(28).flex_none().px(8).gap(8).items_center().rounded(7).cursor_pointer().when(this.open === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.pick(f.path, cx))
-          .child(div().w(14).text_size(11).text_color(f.status === "A" ? t.ansi2 : f.status === "D" ? t.ansi1 : f.status === "U" ? t.ansi1 : t.blocked).child(f.status))
-          .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().max_w(260).min_w(0).truncate().child(name)))
-          // One speech bubble: the draft count when there are drafts, and a click comments on the whole file.
-          .child(h_flex().id(`comment-file-${f.path}`).h(18).min_w(18).px(k ? 5 : 0).gap(3).items_center().justify_center().rounded(4).cursor_pointer()
-            .when(Boolean(k), (e) => e.bg(t.accent + "33").text_size(10).text_color(t.foreground))
-            .when(!k, (e) => e.text_color(t.muted))
-            .hover((s) => s.bg(k ? t.accent + "55" : t.hover).text_color(t.foreground))
-            .tooltip(k ? `${k} draft comment${k > 1 ? "s" : ""} · click to comment on the whole file` : "Comment on the whole file")
-            .on_click((_e, cx) => { cx.stop_propagation(); this.commentFile(f.path, cx); })
-            .when(Boolean(k), (e) => e.child(String(k))).child(svg("mods/reviewer/comment.svg").size(k ? 10 : 12)))
-          .when(f.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${f.add}`))).when(f.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)));
-      })).when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(this.error || (this.loading ? "Loading changes…" : !this.root ? "No folder" : this.scope === "work" ? "No uncommitted changes" : "No changes in this scope")))))
+      .when(!wide, (e) => e.child(this.fileList(t, perFile, false)))
       .when(this.limited, el => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child("Showing the first 1,000 changed files")))
       .child(h_flex().flex_1().min_h(0).items_stretch()
         .child(div().flex_1().min_w(0).min_h(0).relative().font_family(codeFont()).text_size(this.fontSize)
@@ -813,19 +921,50 @@ export default class Changes extends View {
         .child(Scrollbar.vertical("changes-diff").viewport_from_layout().absolute().inset_0())
         .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_color(t.dim).child("Select a file to view its changes")))
         .when(canAsk && !this.composer && n === 0, (e) => e.child(div().absolute().bottom(6).right(14).px(8).py(3).rounded(6).bg(t.raised + "e0").text_size(10).text_color(t.dim).child("Click a line to comment · right-click to ask"))))
+        // Wide: the file list is a column beside the diff.
+        .when(wide, (e) => e.child(this.fileList(t, perFile, true)))
         // The comment box, a card floating over the top-right of the diff while it is open (a strip below it on a narrow panel).
         .when(Boolean(this.composer) && !this.narrow(), (e) => e.child(this.box(t, target, false))))
       // Narrow panel: the comment box is a strip under the diff instead of a column beside it.
       .when(Boolean(this.composer) && this.narrow(), (e) => e.child(this.box(t, target, true)))
       .when(Boolean(this.note_), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note_)))
-      .child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
+      .when(!this.overlay, (e) => e.child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
         .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
-        .child(div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commit(cx)).child(this.busy ? "Committing…" : "Commit")));
+        .child(div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commit(cx)).child(this.busy ? "Committing…" : "Commit"))));
+  }
+
+  // The changed files, as a folder tree. `column`: the strip beside the diff in a wide view, else the one above it.
+  fileList(t, perFile, column) {
+    const rows = this.treeRows(), shown = rows.length;
+    return v_flex().id("changes-list").flex_none().when(column, (e) => e.w(LIST_WIDTH).h_full().border_l(1)).when(!column, (e) => e.h(Math.min(200, Math.max(44, shown * 28 + 12))).border_b(1))
+      .overflow_y_scrollbar().p(6).border_color(t.border).children(rows.map((r) => {
+        const indent = 8 + r.depth * 12;
+        if (r.dir) {
+          return h_flex().id(`dir-${r.path}`).h(28).flex_none().pr(8).pl(indent).gap(6).items_center().rounded(7).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.toggleDir(r.path, cx))
+            .child(div().w(10).flex_none().text_size(10).text_color(t.dim).child(r.closed ? "▸" : "▾"))
+            .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(r.label))
+            .child(div().text_size(10).text_color(t.muted).child(String(r.count)));
+        }
+        const f = r.f, k = perFile[f.path];
+        return h_flex().id(`change-${f.path}`).h(28).flex_none().pr(8).pl(indent).gap(8).items_center().rounded(7).cursor_pointer().when(this.open === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.pick(f.path, cx))
+          .child(div().w(14).text_size(11).text_color(f.status === "A" ? t.ansi2 : f.status === "D" ? t.ansi1 : f.status === "U" ? t.ansi1 : t.blocked).child(f.status))
+          .child(h_flex().flex_1().min_w(0).child(div().min_w(0).truncate().child(r.name)))
+          // One speech bubble: the draft count when there are drafts, and a click comments on the whole file.
+          .child(h_flex().id(`comment-file-${f.path}`).h(18).min_w(18).px(k ? 5 : 0).gap(3).items_center().justify_center().rounded(4).cursor_pointer()
+            .when(Boolean(k), (e) => e.bg(t.accent + "33").text_size(10).text_color(t.foreground))
+            .when(!k, (e) => e.text_color(t.muted))
+            .hover((s) => s.bg(k ? t.accent + "55" : t.hover).text_color(t.foreground))
+            .tooltip(k ? `${k} draft comment${k > 1 ? "s" : ""} · click to comment on the whole file` : "Comment on the whole file")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.commentFile(f.path, cx); })
+            .when(Boolean(k), (e) => e.child(String(k))).child(svg("mods/reviewer/comment.svg").size(k ? 10 : 12)))
+          .when(f.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${f.add}`))).when(f.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)));
+      })).when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(this.error || (this.loading ? "Loading changes…" : !this.root ? "No folder" : this.scope === "work" ? "No uncommitted changes" : "No changes in this scope"))));
   }
 
   pick(path, cx) {
     this.open = this.open === path ? null : path; this.setLines([]); this.note_ = null;
     this.closed = !this.open;
+    if (this.open) this.remember(LAST, this.open);
     const context = this.context;
     if (this.open) cx.spawn(async (cx) => {
       try { await this.load(path, context); }

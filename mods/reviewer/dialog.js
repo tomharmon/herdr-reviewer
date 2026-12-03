@@ -3,7 +3,7 @@
 // (main.js hands the copy over to this class when props().dialog is set).
 // `context` is text the caller already formatted (a file, lines, a hunk);
 // `title` is the short label at the top; `sent` (optional) is a shared key
-// the dialog sets to the send time once the text went out, so the caller
+// the dialog sets to { id: sentId, at: send time } once the text went out, so the caller
 // can react (the panel clears its comments).
 // The note and the context go to the agent as one message with `hc send`.
 // It goes to the focused agent of the space (else an idle one, else the
@@ -45,7 +45,7 @@ export class Dialog {
   // The text went out: close, tell the caller through the `sent` key, toast.
   done(title) {
     this.close(); notify({ title, body: this.title || this.note.trim().slice(0, 80), level: "success" });
-    if (props()?.sent) setShared(props().sent, Date.now());
+    if (props()?.sent) setShared(props().sent, { id: props().sentId ?? null, at: Date.now() });
   }
 
   // The agents in this space; the picked one, else the focused, else an idle one, else the first.

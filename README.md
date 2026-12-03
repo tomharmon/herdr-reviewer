@@ -93,6 +93,17 @@ if you are on a shipped one), replace the `changes` block's mod with
 on the node that holds it (`panel` in `main`). Herdr never overwrites it, since it
 is a clone of the shipped `changes` mod rather than the shipped mod itself.
 
+Optionally bind a key to pop Reviewer up as a dialog, in `keys.json`:
+`"cmd-r": "mod.open:reviewer"`. The same key and Esc close it, it has no
+commit bar, and it closes itself once a review or question is sent.
+
+The changed files show as a folder tree (single-child folder chains are one
+row); in a view 900px wide or more the list is a column beside the diff.
+Long diff lines wrap (`reviewer.wrap` toggles). Untracked files show their
+line count on every refresh, the diff opens on the file you picked last in
+the repo, and the comment box has a *Copy* button for the picked lines. *vs
+main* compares against `origin/<base>` when it exists, like a pull request.
+
 Or ask the agent in your Herdr window to add
 `herdr.dev/mods/vytasgavelis/reviewer`; the steps are in Herdr's
 `AGENTS.md`. Those steps only copy the folder, so ask it to swap the
@@ -109,8 +120,8 @@ mod opened as an overlay of itself.
 
 The mod's version is the `version` field in `mods/reviewer/mod.json`, and
 each release is tagged `v<version>` in this repo. Installed copies carry no
-git history, so quote that field when reporting a problem. Version 0.6.0 was
-last tested on Herdr 0.1.13 (`herdr-app` 0.1.13, `herdr` 0.9.5).
+git history, so quote that field when reporting a problem. Version 0.7.0 was
+last tested on Herdr 0.1.18 (`herdr-app` 0.1.18, `herdr` 0.9.5).
 
 ## Commands and props
 
@@ -124,10 +135,12 @@ default):
 | `reviewer.clear` | Discard the shown scope's drafts |
 | `reviewer.scope` | Cycle Uncommitted, Last commit and vs main |
 | `reviewer.full` | Show or fold the unchanged lines (*Full file*) |
+| `reviewer.wrap` | Turn the wrapping of long diff lines off or on |
 
 Block props: `palette` (`one-dark-pro`, `dark-plus` or `theme`),
 `font_size` (overrides the diff's size), `base` (the branch *vs main*
-compares against; default `origin/HEAD`, else `main`, else `master`).
+compares against; default `origin/HEAD`, else `main`, else `master`; the
+ref used is `origin/<base>` when that exists, else the local branch).
 
 ## Open a file from another mod
 

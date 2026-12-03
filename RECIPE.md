@@ -128,7 +128,7 @@ fill, `foreground` text at 13px. Top to bottom:
   `git diff <commit>~1 <commit>` (the empty tree for a root commit), with
   no untracked files or conflicts, since the working tree isn't part of it. The base branch is `props.base`, else
   `origin/HEAD`'s branch, else `main`, else `master`; the merge base is
-  taken against the local branch when there is one, else `origin/<base>`.
+  taken against `origin/<base>` when it exists (as a pull request does), else the local branch; the picker names the ref used ("vs origin/main").
   A repo opens in "vs main" when the branch has left the base, else
   "Uncommitted"; the choice is remembered per repo and machine in shared
   `reviewer.scope` (a picked commit as `commit:<full hash>`; one that no
@@ -302,7 +302,11 @@ fill, `foreground` text at 13px. Top to bottom:
   for anchoring. `rebuild()` makes the list's `items`: one per row plus one
   per anchored comment after its last row, with `sizes` (rows 1.8× the
   font size, `44 + 1.45 × font size × wrapped lines` for comments, the
-  wrapping estimated from the panel width reported by `on_size_change`).
+  wrapping estimated from the panel width reported by `on_size_change`, divided by `settings().zoom`).
+  Long code rows wrap by default: spans are cut every `cols` characters into
+  visual lines (row height = lines × row), the number and sign on the first;
+  `reviewer.wrap` turns it off and on (shared `reviewer.wrap`; off, the diff
+  scrolls sideways).
 - Comments: `{ id, path, from, to, text }` where `from`/`to` are row
   descriptors `{ kind, number, text }`. The composer is
   `{ path, from, to, editing }` with the same descriptors; `target()`
@@ -400,3 +404,19 @@ fill, `foreground` text at 13px. Top to bottom:
 - Cancelling the dialog keeps the drafts; Discard removes them.
 - Right-clicking a row opens the dialog for that one line.
 - The mod needs nothing else installed: the dialog is its own overlay.
+
+## Later additions (0.6.1-0.7.0)
+
+- `mod.json` has `"title": "Reviewer"` and `"overlay": { "kind": "dialog", "width": 0.75, "height": 0.9 }`
+  so `mod.open:reviewer` pops it up; as an overlay (`props().overlay` set) it
+  has no commit bar, Esc closes it, and it closes after a send.
+- Each send carries a unique id: the dialog sets shared `reviewer.sent` to
+  `{ id, at }`; the panel that started it drops exactly the drafts under the
+  draft key it captured, then closes if it is an overlay.
+- Untracked files are counted with one `grep -cHI '' -- <paths>` per
+  refresh (skipped on Windows; counted on open there).
+- Shared `reviewer.last` (`machine:root` -> path) reopens the last file
+  picked; `repoKey()` / `remember()` serve it and `reviewer.scope`.
+- The comment box has Copy (the target rows' code, no headers, numbers or signs).
+- The file list is a folder tree (`treeRows()`, single-child chains merged,
+  folders collapse); at 900px or wider it is a 280px column right of the diff.
