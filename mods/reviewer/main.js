@@ -902,8 +902,8 @@ export default class Changes extends View {
         .child(div().h(24).px(8).flex().items_center().rounded(6).border_1().border_color(t.border).text_size(12).text_color(t.muted).child(`${this.files.length} files`))
         .when(Boolean(this.root) && this.hasHead, (e) => e.child(this.scopePicker(t)))
         .child(div().flex_1())
-        // Open this review in a tab of its own (the panel's copy stays where it is).
-        .when(!this.overlay, (e) => e.child(div().id("open-dialog").size(24).flex().items_center().justify_center().rounded(6).border_1().border_color(t.border).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Open the review in a new tab").on_click((_e, cx) => { try { run("tab.new", { name: "Review", mod: "reviewer" }); } catch (e) { this.note_ = `Cannot open the tab: ${e}`; cx.notify(); } }).child("↗")))
+        // Move this review into a tab of its own: open the tab, hide the side panel it was in.
+        .when(!this.overlay, (e) => e.child(div().id("open-dialog").size(24).flex().items_center().justify_center().rounded(6).border_1().border_color(t.border).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Open the review in a new tab").on_click((_e, cx) => { try { run("tab.new", { name: "Review", mod: "reviewer" }); try { run("layout.hide", { id: "panel" }); } catch {} } catch (e) { this.note_ = `Cannot open the tab: ${e}`; cx.notify(); } }).child("↗")))
         // Full file: the icon shows what a click does (unfold when folded, fold when the whole file shows).
         .when(this.gaps?.length > 0, (e) => e.child(div().id("full-file").size(24).flex().items_center().justify_center().rounded(6).border_1().border_color(this.full() ? t.accent : t.border).bg(this.full() ? t.accent + "22" : NONE).text_color(this.full() ? t.accent : t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip(this.full() ? "Fold the unchanged lines" : "Show the whole file").on_click((_e, cx) => this.toggleFull(cx))
