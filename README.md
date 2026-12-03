@@ -95,9 +95,14 @@ is a clone of the shipped `changes` mod rather than the shipped mod itself.
 
 Optionally bind a key to pop Reviewer up as a dialog, in `keys.json`:
 `"cmd-r": "mod.open:reviewer"`. The same key and Esc close it, it has no
-commit bar, and it closes itself once a review or question is sent. The
-↗ button in the panel header moves Reviewer into a new tab: it opens the tab and hides the side
-panel (a block with the id `panel`, as in the shipped layouts).
+commit bar, and it closes itself once a review or question is sent. 
+Reviewer is also a plain pane: `herdr-app do pane.split '{"direction":"right","mod":"reviewer"}'`
+splits it in beside the focused pane of the current tab (`tab.new` with
+`"mod": "reviewer"` makes a tab of its own). Unlike the side panel, which is
+window-wide and follows you into every tab, a pane belongs to its tab. To get
+a Changes button that does this, clone Herdr's `tabs` mod and make its
+Changes button run that `pane.split` (and `pane.close` on the tab's reviewer
+pane when it is open).
 
 The changed files show as a folder tree (single-child folder chains are one
 row); in a view 900px wide or more the list is a column beside the diff.
@@ -125,7 +130,7 @@ mod opened as an overlay of itself.
 
 The mod's version is the `version` field in `mods/reviewer/mod.json`, and
 each release is tagged `v<version>` in this repo. Installed copies carry no
-git history, so quote that field when reporting a problem. Version 0.8.6 was
+git history, so quote that field when reporting a problem. Version 0.9.0 was
 last tested on Herdr 0.1.18 (`herdr-app` 0.1.18, `herdr` 0.9.5).
 
 ## Commands and props
