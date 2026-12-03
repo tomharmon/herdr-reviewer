@@ -37,7 +37,7 @@
 //          base: the branch reviews are against (default: origin/HEAD, else main, else master) }.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, Scrollbar, v_virtual_list, VirtualListScrollHandle, Popover } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, nextCommand, props, shared, setShared, closeOverlay } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, nextCommand, props, shared, setShared, closeOverlay, run } from "herdr";
 import { tokenize, languageOf } from "./highlight.js";
 import { ask } from "./ask.js";
 import { palette } from "./palette.js";
@@ -318,6 +318,18 @@ export default class Changes extends View {
         if (f && at > 0) f.add = Number(line.slice(at + 1)) || 0;
       }
     }
+  }
+
+  // This copy's pane when it is one of several panes of its tab (a mod pane, found by being the focused reviewer pane), else null.
+  mine() {
+    const f = focused(), all = panes(), me = all.find((p) => p.mod === "reviewer" && p.pane === f?.pane);
+    return me && all.filter((p) => p.tab === me.tab).length > 1 ? me : null;
+  }
+  popOut(cx) {
+    const me = this.mine();
+    if (!me) return;
+    try { run("tab.new", { name: "Review", mod: "reviewer" }); run("pane.close", { pane: me.pane }); }
+    catch (e) { this.note_ = `Cannot pop out: ${e}`; cx.notify(); }
   }
 
   // A request's path relative to the repo `root` on machine `on` ("" for the
@@ -910,6 +922,8 @@ export default class Changes extends View {
         .child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`))
         .when(Boolean(this.root) && this.hasHead, (e) => e.child(this.scopePicker(t)))
         .child(div().flex_1())
+        // Pop this pane out into a tab of its own (not offered in a dialog, or when it is already alone in its tab).
+        .when(!this.overlay && Boolean(this.mine()), (e) => e.child(div().id("pop-out").size(24).flex().items_center().justify_center().rounded(6).border_1().border_color(t.border).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Pop out into its own tab").on_click((_e, cx) => this.popOut(cx)).child("↗")))
         // Full file: the icon shows what a click does (unfold when folded, fold when the whole file shows).
         .when(this.gaps?.length > 0, (e) => e.child(div().id("full-file").size(24).flex().items_center().justify_center().rounded(6).border_1().border_color(this.full() ? t.accent : t.border).bg(this.full() ? t.accent + "22" : NONE).text_color(this.full() ? t.accent : t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
           .tooltip(this.full() ? "Fold the unchanged lines" : "Show the whole file").on_click((_e, cx) => this.toggleFull(cx))

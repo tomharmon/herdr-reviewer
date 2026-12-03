@@ -420,6 +420,5 @@ fill, `foreground` text at 13px. Top to bottom:
 - The comment box has Copy (the target rows' code, no headers, numbers or signs).
 - The file list is a folder tree (`treeRows()`, single-child chains merged,
   folders collapse); at 900px or wider it is a 280px column right of the diff.
-- A "↗" button in the panel header (not shown in the dialog) runs `tab.new` with `{ name: "Review", mod: "reviewer" }`, a tab whose only pane is the mod, then `layout.hide` `{ id: "panel" }` so the panel copy is gone.
 - `mod.json` has `"focusable": true`: `nextCommand()` yields `"focus"` when `pane.go` lands on the panel (focus the box if open, else the root handle); a click on the root outside the inputs focuses it too.
-- The ↗ header button was dropped in 0.9.0: Reviewer is meant to be opened as a pane (`pane.split {direction, mod: "reviewer"}`) or tab (`tab.new {mod: "reviewer"}`).
+- A "↗" header button (reviewer panes sharing a tab with others) runs `tab.new` `{ name: "Review", mod: "reviewer" }` and then `pane.close` on its own pane (found as the focused reviewer pane in `panes()`).
