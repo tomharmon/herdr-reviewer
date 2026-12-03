@@ -54,7 +54,10 @@ fill, `foreground` text at 13px. Top to bottom:
   in `ansi1` at 11px. With draft comments: a `dim` "Discard" link and a **Submit review
   · N** button (24px tall, 10px side padding, 6px corners, 12px medium,
   `solid` background with `solid_foreground` text). With none, nothing:
-  there is no "Ask about diff" button (`reviewer.ask` does it).
+  there is no "Ask about diff" button (`reviewer.ask` does it). A narrow
+  panel has no room for all of it: under 720px the tab toggle is its icon
+  alone (its tooltip says what it does) and the button reads "Submit · N";
+  under 600px the `+added −deleted` totals go too (the file list has them).
 - **File list**, 28px rows, 6px padding, at most 200px tall then it
   scrolls: a status letter (A `ansi2`, D and U `ansi1`, M `blocked`), the
   folder in `dim` then the name, `+n` and `−n` on the right. A file with
@@ -101,9 +104,9 @@ fill, `foreground` text at 13px. Top to bottom:
     header and then the text in the code font at the diff's size with a
     1.5× line height, 12px sides, 8px above and 10px below. The text is
     wrapped in JS (`wrapText`: at spaces, a word longer than a line cut,
-    every newline and blank line kept) to the card's width (the diff column,
-    or the diff when unwrapped rows make it wider, less the insets, border
-    and sides) and drawn one nowrap line per 1.5× row, so the card's height
+    every newline and blank line kept, CJK two columns) to the card's width
+    (the diff column, also when unwrapped rows make the diff wider, less the
+    insets, border and sides) and drawn one nowrap line per 1.5× row, so the card's height
     (`commentHeight`) is exactly what is drawn and never runs into the code
     under it. Folded, the
     header alone, followed by the text's first line in `muted`, truncated.
@@ -203,7 +206,8 @@ fill, `foreground` text at 13px. Top to bottom:
   above (only up at the file's start, only down at its end), and with 15 or
   fewer hidden lines a lone `unfold-vertical` shows them all. The rest of the
   row reads "N hidden lines" in `dim`, then the next hunk's function context
-  (the text after its second `@@`) in `muted`; a click there shows the whole
+  (the text after its second `@@`) in `muted`, truncated 10px short of the
+  right edge; a click there shows the whole
   fold, a right-click asks about that hunk. A row can't hold handlers, so the
   fold is one item (`z:<gap>:<path>`) and the diff's own mouse-down records
   where the press landed (`local_position.x` over the zoom) to pick the
@@ -237,7 +241,9 @@ fill, `foreground` text at 13px. Top to bottom:
   rows (`pairRows`): a run of removed lines and the run of added lines
   after it pair up line by line, as GitHub's split diff does, the shorter
   side padded with blanks (`raised` at 0x66); unchanged, filled-in and
-  header rows sit on both sides. Each side has one number column (the old
+  header rows sit on both sides, except a note row ("Binary file changed",
+  "\ No newline at end of file"), which belongs to neither side and is drawn
+  once, full width, as in the unified view. Each side has one number column (the old
   number on the left, the new on the right), the sign column and the code,
   wrapped to half the diff (`halfCols()`), a 1px `border` line between
   them; the pair is as tall as its taller side. Folds, comments, the
@@ -409,12 +415,19 @@ fill, `foreground` text at 13px. Top to bottom:
   Inline comments). Widths come from the panel width reported by
   `on_size_change`, divided by `settings().zoom`, less the file list when it
   is a column beside the diff (`diffView()`).
-  Long code rows wrap by default: spans are cut every `cols` characters into
-  visual lines (row height = lines × row), the number and sign on the first
-  (the gutter cells run the row's full height with their tint, the number
-  and sign in a row-high box at their top);
-  `reviewer.wrap` turns it off and on (shared `reviewer.wrap`; off, the diff
-  scrolls sideways).
+  Long code rows wrap by default, the way a text box does (`wrapStarts`,
+  shared with the comment cards): after the last space that fits, a word
+  longer than a line cut at the edge, CJK and emoji counted two columns
+  wide (`WIDE_CHAR`) and free to start a line except closing marks and small
+  kana (`NO_START`). The break offsets are kept on the row per width
+  (`rowStarts`) and the spans cut there (`wrapSpans`) into visual lines (row
+  height = lines × row), the number and sign on the first (the gutter cells
+  run the row's full height with their tint, the number and sign in a
+  row-high box at their top). `reviewer.wrap` turns it off and on (shared
+  `reviewer.wrap`; off, the diff scrolls sideways, as wide as its widest
+  line counted the same way; the comment cards and the contents of the file
+  headers stay as wide as the diff column, so their buttons and labels
+  stay in view, as the comment box's do).
 - Comments: `{ id, path, from, to, text }` where `from`/`to` are row
   descriptors `{ kind, number, text }`. The composer is
   `{ path, from, to, editing }` with the same descriptors; `target()`
@@ -464,9 +477,10 @@ fill, `foreground` text at 13px. Top to bottom:
   bottom and a box mirroring an invisible textarea were also tried and
   dropped (the textarea never reports its cursor, so the drawn caret lied).
 - Comment and code wrapping count characters at 0.62 em, a little wider
-  than JetBrains Mono's 0.6, so a line never runs past its edge; with a
-  much wider code font, or CJK and emoji (counted as one character, drawn
-  about two wide), a line can still be cut at the right.
+  than JetBrains Mono's 0.6, and CJK and emoji at two (their fallback font
+  draws them about 1 em), so a line never runs past its edge but CJK lines
+  end a little short; with a much wider code font a line can still be cut
+  at the right.
 - Block-comment state runs through removed and added rows alike; a comment
   opened on a removed line and closed on an added one colors the rows
   between as comment. Rare and harmless.
@@ -552,7 +566,11 @@ fill, `foreground` text at 13px. Top to bottom:
   with a 12px `copy.svg` in `dim` (`hover` fill) copies the repo-relative
   path with `cx.write_to_clipboard` and shows `check.svg` in `accent` for
   1.5 s. Its place is worked out from the path's length (`HEAD_PATH_X` +
-  length × 0.6 em at 12px + 8px, ±5px), the font being monospaced.
+  length × 0.6 em at 12px + 8px, ±5px), the font being monospaced. A long
+  path is cut short (folder and name each truncate) to the room the header
+  leaves it (`headPathMax`: the diff column less `HEAD_PATH_X`, the button
+  and the labels at the right from `headRight`), and the button's place is
+  worked out from that width instead.
 - Sticky header (no separate file bar): `sticky()` finds the last header item
   above the scroll offset; while that header has scrolled off, a copy of it
   (the same `item()` element, `shadow_md`) is drawn absolute over the top of
@@ -608,7 +626,11 @@ fill, `foreground` text at 13px. Top to bottom:
   hidden and a `reviewer.back` request just closes the tab.
 - Before either move `keepPlace()` stores the top file as the repo's
   `reviewer.last`, so the new copy opens there; `scrollToFile` scrolls the
-  file's header to the top (`scroll_to_item(i, "top")`).
+  file's header to the top (`scrollToTop`). The list's `"top"` means the
+  near edge, so an item below the view would land at its bottom:
+  `scrollToTop` first scrolls to the item that puts the target at or above
+  the top, then on the next frame asks for the target again (now the near
+  edge is the top). Full file keeps its anchor row the same way.
 - Each render, a copy alone in its tab with a home writes
   `reviewer.homes[tab] = home` (dropping tabs that are gone), and answers a
   `reviewer.back` naming its tab (newer than `OPEN_TTL`) with `goBack()` once.

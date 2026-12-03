@@ -122,6 +122,8 @@ function diffRows(lines, lang) {
     row.code = row.kind ? line.slice(1) : "";
     const removed = kind === "-", t = tokenize(row.text.replace(/\t/g, "    "), lang, removed ? oldState : state);
     row.spans = t.spans; row.len = t.spans.reduce((n, sp) => n + sp.text.length, 0);
+    // Wide (CJK, emoji) characters take two columns: such a row is measured when it wraps (rowStarts).
+    row.wide = /[^\u0000-\u10ff]/.test(row.text) && WIDE_CHAR.test(row.text);
     if (removed) oldState = t.state; else if (row.kind) state = t.state;
     return row;
   });
@@ -170,22 +172,45 @@ function fillGaps(lines, text) {
   return out;
 }
 
-// Text cut into lines of at most `cols` characters, the way a text box wraps
-// it: at the spaces between words, a word longer than a line cut where it
-// crosses the edge, every "\n" a line of its own (a blank line too).
+// Characters drawn about two columns wide in a monospace font: CJK, full-width forms, emoji.
+const WIDE_CHAR = /[\p{Emoji_Presentation}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}　-〿！-｠￠-￦]/u;
+// Wide characters a line may not start with (closing marks and small kana stay with the character before them).
+const NO_START = /[、。，．！？：；）」』】〕〉》ーぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ\uFF09\uFF3D\uFF5D]/u;
+// The columns a string takes.
+function widthOf(text) {
+  let w = 0;
+  for (const ch of text) w += ch.charCodeAt(0) < 0x1100 ? 1 : WIDE_CHAR.test(ch) ? 2 : 1;
+  return w;
+}
+// Where a line of text wraps to fit `cols` columns: the offset each visual line
+// starts at (the first is 0). It breaks after the last space that fits, or where
+// the edge cuts a word longer than a line; spaces may run past the edge, as in a
+// text box. A wide (CJK) character may start a line anywhere, as text with no
+// spaces between words would never break otherwise. A line's leading indent is never a line of its own.
+function wrapStarts(text, cols) {
+  const starts = [0];
+  let col = 0, brk = -1, brkCol = 0, word = false;
+  for (let i = 0; i < text.length;) {
+    const ch = String.fromCodePoint(text.codePointAt(i)), w = ch.charCodeAt(0) < 0x1100 ? 1 : WIDE_CHAR.test(ch) ? 2 : 1, space = ch === " " || ch === "\t";
+    if (w === 2 && word && !NO_START.test(ch)) { brk = i; brkCol = col; }
+    if (!space && col > 0 && col + w > cols) {
+      if (brk > starts[starts.length - 1]) { starts.push(brk); col -= brkCol; }
+      else { starts.push(i); col = 0; }
+      brk = -1;
+      if (col > 0 && col + w > cols) { starts.push(i); col = 0; }
+    }
+    col += w; i += ch.length;
+    if (space) { if (word) { brk = i; brkCol = col; } } else word = true;
+  }
+  return starts;
+}
+// Text cut into the lines a text box `cols` columns wide shows (wrapStarts),
+// every "\n" a line of its own (a blank line too).
 function wrapText(text, cols) {
   const out = [];
   for (const para of text.replace(/\r/g, "").replace(/\t/g, "    ").split("\n")) {
-    let line = "";
-    // Each word with the spaces after it (a paragraph's leading spaces come alone).
-    for (const word of para.match(/\S+\s*|\s+/g) ?? []) {
-      if ((line + word).trimEnd().length <= cols) { line += word; continue; }
-      if (line.trim()) { out.push(line.trimEnd()); line = ""; }
-      let rest = line + word;
-      while (rest.trimEnd().length > cols) { out.push(rest.slice(0, cols)); rest = rest.slice(cols); }
-      line = rest;
-    }
-    out.push(line.trimEnd());
+    const starts = wrapStarts(para, cols);
+    starts.forEach((s, k) => out.push(para.slice(s, starts[k + 1] ?? para.length).trimEnd()));
   }
   return out;
 }
@@ -741,11 +766,24 @@ export default class Changes extends View {
   // after which the file's own header is brought to the top.
   headPress(path, x, pinned, cx) {
     // The copy button sits 8px after the path, whose width the code font gives from its length
-    // (0.6 em a character, measured on the header; a few px of slack either side).
-    const end = HEAD_PATH_X + path.length * 12 * 0.6 + 8;
+    // (0.6 em a character, measured on the header; a few px of slack either side), or the
+    // room the header leaves it when it is cut short (headPathMax).
+    const it = this.items[this.headAt.get(path)];
+    const end = HEAD_PATH_X + Math.min(path.length * 12 * 0.6, it ? this.headPathMax(it) : Infinity) + 8;
     if (x != null && x >= end - 5 && x <= end + COPY_SIZE + 5) { this.copyPath(path, cx); return; }
     if (x != null && x >= HEAD_BOX[0] && x <= HEAD_BOX[1]) this.toggleViewed(path, cx); else this.toggleFold(path, cx);
     if (pinned) this.scrollToFile(path);
+  }
+  // A file header's labels at the right, as [text, font size]: reviewed, comments, +added, −removed.
+  headRight(it) {
+    const f = it.f, k = this.perFile?.[f.path];
+    return [it.viewed && [it.collapsed ? "Reviewed · click to show" : "Reviewed", 10], k && [`${k} comment${k > 1 ? "s" : ""}`, 10], f.add > 0 && [`+${f.add}`, 11], f.del > 0 && [`−${f.del}`, 11]].filter(Boolean);
+  }
+  // The most room a file header's path has: the header's diff column, less what is left of
+  // the path (HEAD_PATH_X), the copy button and the labels at the right, each 8px apart, and 10px padding.
+  headPathMax(it) {
+    const right = this.headRight(it).reduce((n, [text, size]) => n + 8 + text.length * size * 0.6, 0);
+    return Math.max(40, this.diffView() - HEAD_PATH_X - 8 - COPY_SIZE - 8 - right - 10 - 4);
   }
   // Copy a file's path (relative to the repo, as its header shows it) to the clipboard.
   copyPath(path, cx) {
@@ -762,7 +800,18 @@ export default class Changes extends View {
     return this.items.length ? this.items[this.items.length - 1].path ?? null : null;
   }
   current() { return this.topShown ?? this.open; }
-  scrollToFile(path) { const i = this.headAt.get(path); if (i !== undefined) this.scroll.scroll_to_item(i, "top"); }
+  scrollToFile(path) { const i = this.headAt.get(path); if (i !== undefined) this.scrollToTop(i); }
+  // Brings item `i` to the top of the view. The list's "top" means the near edge, so an
+  // item below the view would land at the bottom: the view is first moved just past it
+  // (its top at or above the view's), and the next frame asks again, the top now being near.
+  scrollToTop(i) {
+    let view = 0; try { view = this.scroll.viewport_size().height; } catch {}
+    if (!view || this.tops[i] <= this.scrollY()) { this.scroll.scroll_to_item(i, "top"); return; }
+    let j = i;
+    while (j < this.items.length - 1 && this.tops[j] + this.sizes[j] < this.tops[i] + view) j++;
+    this.scroll.scroll_to_item(j, "top");
+    this.topAfter = i;
+  }
   side() { const v = shared(SIDE) ?? props()?.tree_side; return v === "right" ? "right" : "left"; }
 
   // Sizes that depend on the font: a number column (wide enough for the
@@ -771,7 +820,7 @@ export default class Changes extends View {
   measure() {
     const ch = charOf(this.fontSize);
     let top = 0, widest = 0;
-    for (const d of this.docs.values()) { for (const r of d.rows) top = Math.max(top, r.number ?? 0, r.old ?? 0); for (const l of d.lines) if (l.length > widest) widest = l.length; }
+    for (const d of this.docs.values()) { for (const r of d.rows) top = Math.max(top, r.number ?? 0, r.old ?? 0); for (const l of d.lines) if (l.length > widest || (l.length * 2 > widest && widthOf(l) > widest)) widest = Math.max(widest, widthOf(l)); }
     this.gutter = Math.max(30, Math.ceil(String(top).length * ch + 10));
     this.diffWidth = this.wrapOn() ? 0 : this.splitOn() ? Math.max(600, 2 * (Math.ceil(widest * ch) + this.gutter + 16 + 20)) : Math.max(300, Math.ceil(widest * ch) + this.gutterWidth() + 20);
     this.rebuild();
@@ -819,7 +868,13 @@ export default class Changes extends View {
   // The old and new number columns and the sign column.
   gutterWidth() { return this.gutter * 2 + 16; }
   // How many visual lines a row takes: one unless wrapping is on and it is a code row too long for `cols`.
-  rowLines(r, cols) { return this.wrapOn() && r.kind && r.kind !== "@" ? Math.max(1, Math.ceil(r.len / cols)) : 1; }
+  rowLines(r, cols) { return this.wrapOn() && r.kind && r.kind !== "@" ? this.rowStarts(r, cols).length : 1; }
+  // Where a row's code wraps at `cols` columns (wrapStarts: at spaces, CJK two wide), kept on the row per width.
+  rowStarts(r, cols) {
+    if (r.len <= (r.wide ? cols / 2 : cols)) return [0];
+    if (r.wrapAt?.cols !== cols) r.wrapAt = { cols, starts: wrapStarts(r.spans.map((sp) => sp.text).join(""), cols) };
+    return r.wrapAt.starts;
+  }
   // Full file on the file most in view. What was at the top of the view stays there: the first
   // code row on screen (a fold row there goes away) is brought back to the top after the rebuild.
   toggleFull(cx) {
@@ -831,7 +886,7 @@ export default class Changes extends View {
     d.unfolded = new Map();
     this.rebuild();
     const at = anchor ? this.items.findIndex((it) => it.key === anchor) : -1;
-    if (at >= 0) this.scroll.scroll_to_item(at, "top");
+    if (at >= 0) this.scrollToTop(at);
     cx.notify();
   }
   // An arrow on a fold: "down" shows the next STEP lines under the code above
@@ -923,10 +978,12 @@ export default class Changes extends View {
   commentInset() { return 14; }
   commentLine() { return Math.round(this.fontSize * 1.5); }
   // The card's text as the lines it is drawn in. The card is as wide as the
-  // diff column (or the diff, when unwrapped lines make it wider), less the
-  // insets, its 1px border and the text's 12px sides.
+  // diff column, also when unwrapped lines make the diff wider and it scrolls
+  // sideways (so its buttons and text stay in view, as the comment box's do),
+  // less the insets, its 1px border and the text's 12px sides.
+  cardWidth() { return this.wrapOn() ? null : this.diffView(); }
   commentLines(text) {
-    const w = Math.max(this.diffView(), this.diffWidth) - 2 * this.commentInset() - 2 - 24;
+    const w = this.diffView() - 2 * this.commentInset() - 2 - 24;
     return wrapText(text || "(empty)", Math.max(20, Math.floor(w / charOf(this.fontSize))));
   }
   // Card: 1px border, the header strip, and when open a 1px line and `lines` of text with 8px above and 10px below.
@@ -986,7 +1043,7 @@ export default class Changes extends View {
     if (button === "right" && it?.kind === "fold") { if (it.hunk >= 0) this.itemAsk(`r:${it.hunk}:${it.path}`, cx); return; }
     // A comment card: note which header button the press is on; the trash starts a hold.
     if (button === "left" && it?.kind === "comment") {
-      this.pressCard = this.cardButton(this.pressX, y - this.tops[at], e.bounds ? e.bounds.width / z : 0);
+      this.pressCard = this.cardButton(this.pressX, y - this.tops[at], this.cardWidth() ?? (e.bounds ? e.bounds.width / z : 0));
       if (this.pressCard === "trash") { this.holding = { id: it.id, start: Date.now() }; this.tickHold(cx); cx.notify(); }
       return;
     }
@@ -1314,21 +1371,21 @@ export default class Changes extends View {
   item(it, t, colors, target, commented) {
     const rows = this.docs.get(it.path)?.rows ?? [];
     if (it.kind === "head") {
-      const f = it.f, k = this.perFile?.[f.path], parts = f.path.split("/"), name = parts.pop();
-      return h_flex().w_full().h(HEAD_H).flex_none().px(10).gap(8).items_center().cursor_pointer().bg(t.raised).border_b(1).border_color(t.border).border_t(1).text_size(12)
+      const f = it.f, parts = f.path.split("/"), name = parts.pop();
+      // The strip runs the diff's whole width; what is on it is laid out across the diff column, so with
+      // unwrapped lines scrolling sideways its labels at the right stay in view (the composer and cards do too).
+      return div().w_full().h(HEAD_H).flex_none().cursor_pointer().bg(t.raised).border_b(1).border_color(t.border).border_t(1).text_size(12).child(h_flex().when(this.wrapOn(), (e) => e.w_full()).when(!this.wrapOn(), (e) => e.w(this.diffView())).h_full().px(10).gap(8).items_center()
         .child(div().w(10).flex_none().text_size(10).text_color(t.dim).child(it.collapsed ? "▸" : "▾"))
         // The reviewed eye, outlined until the file is marked reviewed, then filled (at HEAD_BOX: a list
         // row has one click, so headPress tells it from the rest by where it was pressed).
         .child(div().w(16).flex_none().flex().items_center().justify_center().text_color(it.viewed ? t.accent : t.dim).child(svg(it.viewed ? "mods/reviewer/eye-filled.svg" : "mods/reviewer/eye.svg").size(15)))
         .child(div().w(14).flex_none().text_size(11).text_color(f.status === "A" ? t.ansi2 : f.status === "D" || f.status === "U" ? t.ansi1 : t.blocked).child(f.status))
-        .child(h_flex().min_w(0).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().min_w(0).truncate().font_medium().child(name)))
+        .child(h_flex().min_w(0).max_w(this.headPathMax(it)).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().min_w(0).truncate().font_medium().child(name)))
         // Right after the path, a button that copies it (a check for a moment once copied); headPress finds it from the path's length.
         .child(div().size(COPY_SIZE).flex_none().flex().items_center().justify_center().rounded(4).text_color(this.copiedPath === f.path ? t.accent : t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .child(svg(this.copiedPath === f.path ? "mods/reviewer/check.svg" : "mods/reviewer/copy.svg").size(12)))
         .child(div().flex_1())
-        .when(it.viewed, (e) => e.child(div().text_size(10).text_color(t.accent).child(it.collapsed ? "Reviewed · click to show" : "Reviewed")))
-        .when(Boolean(k), (e) => e.child(div().text_size(10).text_color(t.accent).child(`${k} comment${k > 1 ? "s" : ""}`)))
-        .when(f.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${f.add}`))).when(f.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)));
+        .children(this.headRight(it).map(([text, size]) => div().flex_none().text_size(size).text_color(text[0] === "+" ? t.ansi2 : text[0] === "−" ? t.ansi1 : t.accent).child(text))));
     }
     // The comment box's place: empty, the box is drawn over it.
     if (it.kind === "editor") return div().w_full().h(it.height).flex_none();
@@ -1343,7 +1400,7 @@ export default class Changes extends View {
       // At the top right, a pencil (edit) and a red trash (hold to delete: it fills while held).
       const held = this.holding?.id === it.id ? Math.min(1, (Date.now() - this.holding.start) / HOLD_MS) : 0;
       const icon = (name, color, hover) => div().size(24).flex_none().relative().flex().items_center().justify_center().rounded(5).overflow_hidden().cursor_pointer().text_color(color).hover((s) => s.bg(hover));
-      return div().w_full().h(it.height).flex_none().pl(this.commentInset()).pr(this.commentInset()).py(6)
+      return div().when(this.cardWidth() === null, (e) => e.w_full()).when(this.cardWidth() !== null, (e) => e.w(this.cardWidth())).h(it.height).flex_none().pl(this.commentInset()).pr(this.commentInset()).py(6)
         .child(v_flex().w_full().rounded(6).border_1().border_color(held ? t.ansi1 : t.border).bg(t.surface).overflow_hidden()
           .child(this.cardHead(t, span, it.closed ? "unfold-vertical" : "fold-vertical").when(!it.closed, (e) => e.border_b(1).border_color(t.border))
             .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(it.closed ? text.split("\n")[0] : ""))
@@ -1364,7 +1421,7 @@ export default class Changes extends View {
         .border_t(1).border_b(1).border_color(t.accent + "26")
         .child(h_flex().w(this.gutterWidth()).h_full().flex_none().bg(t.accent + "1a").children(it.buttons.map((b) =>
           div().w(w).h_full().flex_none().flex().items_center().justify_center().text_color(t.accent).hover((s) => s.bg(t.accent + "40").text_color(t.foreground)).child(svg(`mods/reviewer/${icon[b]}.svg`).size(14)))))
-        .child(h_flex().flex_1().min_w(0).h_full().pl(10).gap(10).items_center().hover((s) => s.bg(t.accent + "1f").text_color(t.foreground))
+        .child(h_flex().flex_1().min_w(0).h_full().pl(10).pr(10).gap(10).items_center().hover((s) => s.bg(t.accent + "1f").text_color(t.foreground))
           .child(div().flex_none().child(`${it.hidden} hidden line${it.hidden > 1 ? "s" : ""}`))
           .when(Boolean(it.context), (e) => e.child(div().min_w(0).truncate().text_color(t.muted).child(it.context))));
     }
@@ -1374,12 +1431,13 @@ export default class Changes extends View {
       return h_flex().w_full().h(this.row).flex_none().items_center().cursor_pointer().bg(t.raised).border_l(2).border_color(on ? t.accent : NONE)
         .child(div().w(this.gutterWidth()).flex_none()).child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(spans[0].text));
     }
-    if (it.split) return this.splitRow(it, t, colors, target, commented);
+    // A note row ("Binary file changed", "\\ No newline at end of file") belongs to neither side: once, full width.
+    if (it.split && kind !== "") return this.splitRow(it, t, colors, target, commented);
     // Added and removed rows get a clear tint (stronger when targeted), a
     // colored sign column and a tinted gutter, like a GitHub diff.
     const tint = kind === "+" ? colors.added : kind === "-" ? colors.removed : null;
     // Wrapped, a long line is cut into visual lines of `cols` characters; the number and sign sit on the first.
-    const lines = this.rowLines(rows[i], this.builtCols), visual = lines > 1 ? this.wrapSpans(spans, this.builtCols) : [spans];
+    const lines = this.rowLines(rows[i], this.builtCols), visual = lines > 1 ? this.wrapSpans(spans, this.rowStarts(rows[i], this.builtCols)) : [spans];
     const code = (list) => h_flex().whitespace_nowrap().children(list.map((s) => s.cls ? div().text_color(colors[s.cls] ?? t.foreground).child(s.text) : div().child(s.text)));
     // The gutter cells run the row's full height (their tint with them); the number and sign sit
     // on the first visual line, each visual line centered in a row's height as a single row is.
@@ -1401,7 +1459,7 @@ export default class Changes extends View {
       const r = rows[i], kind = r.kind, tint = kind === "+" ? colors.added : kind === "-" ? colors.removed : null;
       const on = target && target.path === it.path && i >= target.from && i <= target.to, mark = commented.has(`${it.path}|${i}`);
       const n = side === "l" ? (kind === "+" ? undefined : r.old) : (kind === "-" ? undefined : r.number);
-      const lines = this.rowLines(r, cols), visual = lines > 1 ? this.wrapSpans(r.spans, cols) : [r.spans];
+      const lines = this.rowLines(r, cols), visual = lines > 1 ? this.wrapSpans(r.spans, this.rowStarts(r, cols)) : [r.spans];
       return h_flex().flex_1().min_w(0).h_full().items_start().overflow_hidden().border_l(2).border_color(on ? t.accent : mark ? t.accent + "66" : NONE)
         .when(Boolean(tint), (e) => e.bg(tint + (on ? "5c" : "30"))).when(!tint && on, (e) => e.bg(t.selected))
         .child(this.gutterCell(n, tint, on, t))
@@ -1422,19 +1480,21 @@ export default class Changes extends View {
       .child(h_flex().h(this.row).justify_center().items_center().font_bold().text_color(tint ?? NONE).child(kind === "+" ? "+" : kind === "-" ? "−" : " "));
   }
 
-  // Spans cut into lines of at most `cols` characters, splitting a span where it crosses the edge.
-  wrapSpans(spans, cols) {
-    const lines = [[]]; let used = 0;
+  // Spans cut into visual lines at the offsets `starts` (rowStarts), splitting a span where a line ends inside it.
+  wrapSpans(spans, starts) {
+    const lines = starts.map(() => []);
+    let at = 0, k = 0;
     for (const sp of spans) {
       let text = sp.text;
       while (text.length) {
-        if (used === cols) { lines.push([]); used = 0; }
-        const part = text.slice(0, cols - used);
-        lines[lines.length - 1].push({ text: part, cls: sp.cls }); used += part.length; text = text.slice(part.length);
+        while (k + 1 < starts.length && starts[k + 1] <= at) k++;
+        const part = k + 1 < starts.length ? text.slice(0, starts[k + 1] - at) : text;
+        lines[k].push({ text: part, cls: sp.cls }); at += part.length; text = text.slice(part.length);
       }
     }
     return lines;
   }
+
 
   render(cx) {
     if (this.dialog) return this.dialog.render(cx);
@@ -1458,11 +1518,16 @@ export default class Changes extends View {
     this.perFile = perFile;
     const viewedCount = this.files.filter((f) => this.isViewed(f.path)).length, pinned = this.sticky(), fullPath = this.mainFile() ?? "", fullDoc = this.docs.get(fullPath), fullOn = this.full(fullPath), fullCan = Boolean(fullDoc?.gaps.length);
     this.drawnY = this.scrollY();
+    // The second half of scrollToTop, once the first move has been drawn.
+    if (this.topAfter != null) { const i = this.topAfter; this.topAfter = null; cx.timer.after(1, (cx) => { this.scroll.scroll_to_item(i, "top"); cx.notify(); }); }
     const button = (id, label, primary, action) => div().id(id).h(24).px(10).flex().items_center().rounded(6).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground).text_size(12).font_medium().cursor_pointer().hover((s) => s.opacity(0.88)).on_click(action).child(label);
     const link = (id, label, action) => div().id(id).h(24).px(8).flex().items_center().rounded(6).text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(action).child(label);
     // In a pane Herdr draws the frame (border, focus ring, a header naming it "Changes"); elsewhere the panel draws its own.
     const here = this.here(), framed = !here;
     this.syncTab(here, cx);
+    // A narrow panel has no room for the whole toolbar: under 720px the tab button is its icon alone
+    // and Submit drops "review"; under 600px the +/− totals go too (the file list has them).
+    const compact = this.layoutWidth() < 720, tight = this.layoutWidth() < 600;
     return v_flex().id("changes").size_full().min_h(0).relative().overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13).track_focus(this.handle)
       .when(framed, (e) => e.rounded(10).border_1().border_color(focus || this.composer ? t.accent : t.border))
       // A click on the panel's own background takes the keyboard, like clicking a pane (never from the comment box).
@@ -1476,10 +1541,10 @@ export default class Changes extends View {
       .child(h_flex().h(framed ? 42 : 38).flex_none().px(framed ? 14 : 10).gap(8).items_center().border_b(1).border_color(t.border)
         .when(framed, (e) => e.child(div().font_semibold().child("Changes")))
         .child(div().h(24).px(8).flex().items_center().rounded(6).border_1().border_color(t.border).text_size(12).text_color(t.muted).child(`${this.files.length} files${viewedCount ? ` · ${viewedCount} reviewed` : ""}`))
-        .child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`))
+        .when(!tight, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`)))
         .when(Boolean(this.root) && this.hasHead, (e) => e.child(this.scopePicker(t)))
         .child(div().flex_1())
-        .when(Boolean(here), (e) => e.child(this.tabToggle(t, here)))
+        .when(Boolean(here), (e) => e.child(this.tabToggle(t, here, compact)))
         // Full file: the icon shows what a click does (unfold when folded, fold when the whole file shows).
         // Unified or split: two icon buttons as one control, the shown view's lit.
         .child(h_flex().id("view-mode").h(24).flex_none().rounded(6).border_1().border_color(t.border).overflow_hidden().children([["unified", "rows-2", "Unified view"], ["split", "columns-2", "Split view: old on the left, new on the right"]].map(([mode, icon, tip]) => {
@@ -1493,7 +1558,7 @@ export default class Changes extends View {
           .when(fullCan, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => this.toggleFull(cx))).when(!fullCan, (e) => e.opacity(0.45))
           .tooltip(!fullCan ? `Nothing folded in ${fullPath.split("/").pop() || "this file"}` : `${fullOn ? "Fold the unchanged lines of" : "Show the whole of"} ${fullPath.split("/").pop()}`)
           .child(svg(fullOn ? "mods/reviewer/fold-vertical.svg" : "mods/reviewer/unfold-vertical.svg").size(13))))
-        .when(n > 0, (e) => e.child(link("review-discard", "Discard", (_e, cx) => this.setComments([], cx))).child(button("review-submit", `Submit review · ${n}`, true, (_e, cx) => this.submit(cx)))))
+        .when(n > 0, (e) => e.child(link("review-discard", "Discard", (_e, cx) => this.setComments([], cx))).child(button("review-submit", `${compact ? "Submit" : "Submit review"} · ${n}`, true, (_e, cx) => this.submit(cx)))))
       .when(!wide, (e) => e.child(this.fileList(t, perFile, false)))
       .when(this.limited, el => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child("Showing the first 1,000 changed files")))
       .child(h_flex().flex_1().min_h(0).items_stretch()
@@ -1528,7 +1593,7 @@ export default class Changes extends View {
 
   // One button moves the review between its tab and a tab of its own: "Own tab"
   // beside other panes, "Back to <tab>" alone in a tab it was moved into.
-  tabToggle(t, here) {
+  tabToggle(t, here, compact) {
     const others = panes().some((p) => p.tab === here.tab && p.pane !== here.pane), home = others ? null : this.home(here);
     if (!others && !home) return div();
     const name = home ? spaces().flatMap((s) => s.tabs ?? []).find((tb) => tb.id === home.tab)?.name ?? "" : "";
@@ -1537,7 +1602,7 @@ export default class Changes extends View {
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .tooltip(others ? "Move the review into a tab of its own" : `Put the review back beside the pane it left${name ? ` in “${name}”` : ""}`)
       .on_click((_e, cx) => { cx.stop_propagation(); this.toggleTab(); })
-      .child(svg(others ? "mods/reviewer/own-tab.svg" : "mods/reviewer/back.svg").size(13)).child(label);
+      .child(svg(others ? "mods/reviewer/own-tab.svg" : "mods/reviewer/back.svg").size(13)).when(!compact, (e) => e.child(label));
   }
 
   // A press on a list row: its key says what it is (`h:<path>` header, `r:<i>:<path>` line, `z:<gap>:<path>` a fold, `c:<id>` comment).
