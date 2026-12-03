@@ -170,6 +170,26 @@ function fillGaps(lines, text) {
   return out;
 }
 
+// Text cut into lines of at most `cols` characters, the way a text box wraps
+// it: at the spaces between words, a word longer than a line cut where it
+// crosses the edge, every "\n" a line of its own (a blank line too).
+function wrapText(text, cols) {
+  const out = [];
+  for (const para of text.replace(/\r/g, "").replace(/\t/g, "    ").split("\n")) {
+    let line = "";
+    // Each word with the spaces after it (a paragraph's leading spaces come alone).
+    for (const word of para.match(/\S+\s*|\s+/g) ?? []) {
+      if ((line + word).trimEnd().length <= cols) { line += word; continue; }
+      if (line.trim()) { out.push(line.trimEnd()); line = ""; }
+      let rest = line + word;
+      while (rest.trimEnd().length > cols) { out.push(rest.slice(0, cols)); rest = rest.slice(cols); }
+      line = rest;
+    }
+    out.push(line.trimEnd());
+  }
+  return out;
+}
+
 // A short fingerprint of a string; a viewed mark is kept with the one of the file's diff, so a changed file loses it.
 const hash = (str) => { let h = 5381; for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0; return `${(h >>> 0).toString(36)}:${str.length}`; };
 // `git diff` of several files, cut into each file's lines by path (no renames, so "a/<p> b/<p>" splits in the middle).
@@ -789,11 +809,13 @@ export default class Changes extends View {
   splitOn() { return shared(SPLIT) === true; }
   setSplit(on, cx) { if (on === this.splitOn()) return; setShared(SPLIT, on); this.measure(); cx.notify(); }
   // Characters on a wrapped line of one side in the split view: half the diff, less its gutter and sign.
-  halfCols() { return Math.max(12, Math.floor(((this.layoutWidth() - (this.wideList() ? LIST_WIDTH : 0)) / 2 - this.gutter - 16 - 12) / charOf(this.fontSize))); }
+  halfCols() { return Math.max(12, Math.floor((this.diffView() / 2 - this.gutter - 16 - 12) / charOf(this.fontSize))); }
   // The width in layout pixels: the size event reports screen pixels, which zoom scales.
   layoutWidth() { return (this.size?.width ?? 368) / (Number(settings().zoom) || 1); }
+  // The diff column's width: the panel, less the file list when it is a column beside the diff (and its 1px border).
+  diffView() { return this.layoutWidth() - (this.wideList() ? LIST_WIDTH + 1 : 0); }
   // Characters that fit on a wrapped line, after the gutter, the sign column and the margins.
-  cols() { return Math.max(20, Math.floor((this.layoutWidth() - this.gutterWidth() - 24) / charOf(this.fontSize))); }
+  cols() { return Math.max(20, Math.floor((this.diffView() - this.gutterWidth() - 24) / charOf(this.fontSize))); }
   // The old and new number columns and the sign column.
   gutterWidth() { return this.gutter * 2 + 16; }
   // How many visual lines a row takes: one unless wrapping is on and it is a code row too long for `cols`.
@@ -830,7 +852,7 @@ export default class Changes extends View {
     this.builtWrap = this.wrapOn(); this.builtCols = this.cols(); this.builtSplit = this.splitOn(); this.builtHalf = this.halfCols();
     const target = this.target(), editing = this.composer?.editing ?? null, items = [];
     this.headAt = new Map();
-    const mk = (c, path) => { const closed = this.closedComments.has(c.id); return { key: `c:${c.id}`, kind: "comment", id: c.id, path, text: c.text, closed, height: this.commentHeight(c.text, closed) }; };
+    const mk = (c, path) => { const closed = this.closedComments.has(c.id), wrapped = this.commentLines(c.text); return { key: `c:${c.id}`, kind: "comment", id: c.id, path, text: c.text, wrapped, closed, height: this.commentHeight(wrapped.length, closed) }; };
     // The comment box sits in the list as a gap of its height (`boxH`, measured
     // once drawn) where the comment goes; the box itself is drawn over that gap
     // (a row can't hold a textarea). The comment being edited gives up its place to it.
@@ -895,15 +917,21 @@ export default class Changes extends View {
   }
 
   // A comment is a card inset under the code: 14px in from each side, 6px
-  // above and below. Its text has a set line height, so the card's height is
-  // worked out, not measured.
+  // above and below. A list row's height is set before it is drawn, so the
+  // card's text is wrapped here (wrapText) and drawn a line per row of a set
+  // height: the height worked out is the height drawn, however it wraps.
   commentInset() { return 14; }
   commentLine() { return Math.round(this.fontSize * 1.5); }
-  // Card: 1px border, the header strip, and when open a 1px line and the text with 8px above and 10px below.
-  commentHeight(text, closed) {
+  // The card's text as the lines it is drawn in. The card is as wide as the
+  // diff column (or the diff, when unwrapped lines make it wider), less the
+  // insets, its 1px border and the text's 12px sides.
+  commentLines(text) {
+    const w = Math.max(this.diffView(), this.diffWidth) - 2 * this.commentInset() - 2 - 24;
+    return wrapText(text || "(empty)", Math.max(20, Math.floor(w / charOf(this.fontSize))));
+  }
+  // Card: 1px border, the header strip, and when open a 1px line and `lines` of text with 8px above and 10px below.
+  commentHeight(lines, closed) {
     if (closed) return 12 + 2 + CARD_HEAD;
-    const cpl = Math.max(20, Math.floor((this.layoutWidth() - this.commentInset() - 14 - 2 - 24) / charOf(this.fontSize)));
-    const lines = text.split("\n").reduce((n, l) => n + Math.max(1, Math.ceil(l.length / cpl)), 0);
     return 12 + 2 + CARD_HEAD + 1 + 18 + lines * this.commentLine();
   }
   // The composer's target rows in the current diff, or null (also for a whole-file comment).
@@ -1324,7 +1352,8 @@ export default class Changes extends View {
             .child(icon("trash", t.ansi1, t.ansi1 + "22")
               .when(held > 0, (e) => e.child(div().absolute().left(0).bottom(0).w_full().h(Math.round(24 * held)).bg(t.ansi1 + "55")))
               .child(svg("mods/reviewer/trash.svg").size(14))))
-          .when(!it.closed, (e) => e.child(div().px(12).pt(8).pb(10).text_size(this.fontSize).line_height(`${lh}px`).whitespace_normal().text_color(it.text ? t.foreground : t.dim).child(text))));
+          .when(!it.closed, (e) => e.child(v_flex().px(12).pt(8).pb(10).text_size(this.fontSize).text_color(it.text ? t.foreground : t.dim)
+            .children(it.wrapped.map((l) => h_flex().h(lh).flex_none().items_center().whitespace_nowrap().child(l || " "))))));
     }
     if (it.kind === "fold") {
       // The gutter holds the buttons side by side (which one a click hit is
@@ -1352,12 +1381,14 @@ export default class Changes extends View {
     // Wrapped, a long line is cut into visual lines of `cols` characters; the number and sign sit on the first.
     const lines = this.rowLines(rows[i], this.builtCols), visual = lines > 1 ? this.wrapSpans(spans, this.builtCols) : [spans];
     const code = (list) => h_flex().whitespace_nowrap().children(list.map((s) => s.cls ? div().text_color(colors[s.cls] ?? t.foreground).child(s.text) : div().child(s.text)));
-    return h_flex().w_full().h(it.height).flex_none().cursor_pointer().border_l(2).border_color(on ? t.accent : mark ? t.accent + "66" : NONE)
+    // The gutter cells run the row's full height (their tint with them); the number and sign sit
+    // on the first visual line, each visual line centered in a row's height as a single row is.
+    return h_flex().w_full().h(it.height).flex_none().items_start().cursor_pointer().border_l(2).border_color(on ? t.accent : mark ? t.accent + "66" : NONE)
       .when(Boolean(tint), (e) => e.bg(tint + (on ? "5c" : "30")))
       .when(!tint && on, (e) => e.bg(t.selected))
-      .children([kind === "+" ? undefined : old, kind === "-" ? undefined : number].map((n) => div().w(this.gutter).flex_none().text_right().pr(6).when(Boolean(tint), (e) => e.bg(tint + "26")).text_color(on ? t.foreground : tint ? t.foreground + "cc" : t.dim).child(n === undefined ? "" : String(n))))
-      .child(div().w(16).flex_none().text_center().font_bold().text_color(tint ?? NONE).child(kind === "+" ? "+" : kind === "-" ? "−" : " "))
-      .child(lines > 1 ? v_flex().flex_1().min_w(0).children(visual.map((l) => div().h(this.row).flex_none().child(code(l)))) : h_flex().flex_1().min_w(0).whitespace_nowrap().children(spans.map((s) => s.cls ? div().text_color(colors[s.cls] ?? t.foreground).child(s.text) : div().child(s.text))));
+      .children([kind === "+" ? undefined : old, kind === "-" ? undefined : number].map((n) => this.gutterCell(n, tint, on, t)))
+      .child(this.signCell(kind, tint))
+      .child(v_flex().flex_1().min_w(0).children(visual.map((l) => h_flex().h(this.row).flex_none().items_center().child(code(l)))));
   }
 
   // A row of the split view: the old side on the left (its old line number), the new on the
@@ -1373,11 +1404,22 @@ export default class Changes extends View {
       const lines = this.rowLines(r, cols), visual = lines > 1 ? this.wrapSpans(r.spans, cols) : [r.spans];
       return h_flex().flex_1().min_w(0).h_full().items_start().overflow_hidden().border_l(2).border_color(on ? t.accent : mark ? t.accent + "66" : NONE)
         .when(Boolean(tint), (e) => e.bg(tint + (on ? "5c" : "30"))).when(!tint && on, (e) => e.bg(t.selected))
-        .child(div().w(this.gutter).h_full().flex_none().text_right().pr(6).when(Boolean(tint), (e) => e.bg(tint + "26")).text_color(on ? t.foreground : tint ? t.foreground + "cc" : t.dim).child(n === undefined ? "" : String(n)))
-        .child(div().w(16).flex_none().text_center().font_bold().text_color(tint ?? NONE).child(kind === "+" ? "+" : kind === "-" ? "−" : " "))
-        .child(v_flex().flex_1().min_w(0).children(visual.map((l) => h_flex().h(this.row).flex_none().whitespace_nowrap().children(l.map(span)))));
+        .child(this.gutterCell(n, tint, on, t))
+        .child(this.signCell(kind, tint))
+        .child(v_flex().flex_1().min_w(0).children(visual.map((l) => h_flex().h(this.row).flex_none().items_center().whitespace_nowrap().children(l.map(span)))));
     };
     return h_flex().w_full().h(it.height).flex_none().cursor_pointer().child(half(it.l, "l")).child(div().w(1).h_full().flex_none().bg(t.border)).child(half(it.r, "r"));
+  }
+
+  // A line-number cell of a diff row: as tall as the row (its tint too), the number right-aligned on the first visual line.
+  gutterCell(n, tint, on, t) {
+    return div().w(this.gutter).h_full().flex_none().when(Boolean(tint), (e) => e.bg(tint + "26"))
+      .child(h_flex().h(this.row).justify_end().items_center().pr(6).text_color(on ? t.foreground : tint ? t.foreground + "cc" : t.dim).child(n === undefined ? "" : String(n)));
+  }
+  // The sign column: a bold + or − on the first visual line.
+  signCell(kind, tint) {
+    return div().w(16).h_full().flex_none()
+      .child(h_flex().h(this.row).justify_center().items_center().font_bold().text_color(tint ?? NONE).child(kind === "+" ? "+" : kind === "-" ? "−" : " "));
   }
 
   // Spans cut into lines of at most `cols` characters, splitting a span where it crosses the edge.

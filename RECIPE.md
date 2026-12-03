@@ -99,8 +99,13 @@ fill, `foreground` text at 13px. Top to bottom:
     (no author, badge or path: it is a local review of an agent's work, and
     the file header names the file). Open, a 1px `border` line under the
     header and then the text in the code font at the diff's size with a
-    1.5× line height, 12px sides, 8px above and 10px below, wrapping; the
-    card's height is computed from that (`commentHeight`). Folded, the
+    1.5× line height, 12px sides, 8px above and 10px below. The text is
+    wrapped in JS (`wrapText`: at spaces, a word longer than a line cut,
+    every newline and blank line kept) to the card's width (the diff column,
+    or the diff when unwrapped rows make it wider, less the insets, border
+    and sides) and drawn one nowrap line per 1.5× row, so the card's height
+    (`commentHeight`) is exactly what is drawn and never runs into the code
+    under it. Folded, the
     header alone, followed by the text's first line in `muted`, truncated.
     Comments start open; a click on the toggle folds or opens one, kept in
     `closedComments` for the session. At the header's right, open or folded,
@@ -400,10 +405,14 @@ fill, `foreground` text at 13px. Top to bottom:
   loads (`setLines`), which also builds `index` (row descriptor → index)
   for anchoring. `rebuild()` makes the list's `items`: one per row plus one
   per anchored comment after its last row, with `sizes` (rows 1.8× the
-  font size, `44 + 1.45 × font size × wrapped lines` for comments, the
-  wrapping estimated from the panel width reported by `on_size_change`, divided by `settings().zoom`).
+  font size, `65 + round(1.5 × font size) × wrapped lines` for open comments, see
+  Inline comments). Widths come from the panel width reported by
+  `on_size_change`, divided by `settings().zoom`, less the file list when it
+  is a column beside the diff (`diffView()`).
   Long code rows wrap by default: spans are cut every `cols` characters into
-  visual lines (row height = lines × row), the number and sign on the first;
+  visual lines (row height = lines × row), the number and sign on the first
+  (the gutter cells run the row's full height with their tint, the number
+  and sign in a row-high box at their top);
   `reviewer.wrap` turns it off and on (shared `reviewer.wrap`; off, the diff
   scrolls sideways).
 - Comments: `{ id, path, from, to, text }` where `from`/`to` are row
@@ -454,9 +463,10 @@ fill, `foreground` text at 13px. Top to bottom:
   the diff because the offset couldn't be read then; a strip docked at the
   bottom and a box mirroring an invisible textarea were also tried and
   dropped (the textarea never reports its cursor, so the drawn caret lied).
-- Comment heights are estimated (0.62 em per character); a
-  comment with very long words may wrap one line more than estimated and
-  clip its last line. Keep comments short or widen the panel.
+- Comment and code wrapping count characters at 0.62 em, a little wider
+  than JetBrains Mono's 0.6, so a line never runs past its edge; with a
+  much wider code font, or CJK and emoji (counted as one character, drawn
+  about two wide), a line can still be cut at the right.
 - Block-comment state runs through removed and added rows alike; a comment
   opened on a removed line and closed on an added one colors the rows
   between as comment. Rare and harmless.

@@ -146,7 +146,7 @@ waits up to 30 seconds for Reviewer to show that repo, then is dropped. A
 
 The version is the `version` field in `mods/reviewer/mod.json`; each release
 is tagged `v<version>`. Quote that field when reporting a problem. Version
-0.13.0 was tested on Herdr 0.1.18 (`herdr-app` 0.1.18, `herdr` 0.9.5).
+0.13.1 was tested on Herdr 0.1.20 (`herdr-app` 0.1.20, `herdr` 0.9.5).
 
 `RECIPE.md` is the full brief this mod was built from: an agent with an
 empty folder can rebuild it from there.
