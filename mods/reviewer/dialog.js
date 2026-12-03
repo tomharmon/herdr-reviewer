@@ -1,15 +1,17 @@
 // The send dialog of reviewer, opened as an overlay of the same mod:
-//   openOverlay({ mod: "reviewer", kind: "dialog", width, height, props: { dialog: true, title, context, sent } })
+//   openOverlay({ mod: "reviewer", kind: "dialog", width, height, props: { dialog: true, heading, title, context, sent } })
 // (main.js hands the copy over to this class when props().dialog is set).
 // `context` is text the caller already formatted (a file, lines, a hunk);
-// `title` is the short label at the top; `sent` (optional) is a shared key
+// `heading` is the dialog's heading ("Submit review" for a review, else "Ask the agent");
+// `title` is the short label beside it; `sent` (optional) is a shared key
 // the dialog sets to { id: sentId, at: send time } once the text went out, so the caller
 // can react (the panel clears its comments).
 // The note and the context go to the agent as one message with `hc send`.
 // It goes to the focused agent of the space (else an idle one, else the
 // first); a dropdown picks another. The context is read-only: it scrolls
 // both ways and can be copied.
-// Enter or cmd-enter sends, Esc closes. Commands: "reviewer.send", "reviewer.close".
+// Cmd-enter sends (Enter is a new line in the note), Esc closes, Y copies the context while the
+// note doesn't have the keyboard (a click elsewhere in the dialog takes it). Commands: "reviewer.send", "reviewer.close".
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, Popover } from "gpui-base";
 import { agents, focused, spaces, knownAgents, hc, run, notify, props, closeOverlay, theme, settings, nextCommand, setShared } from "herdr";
@@ -19,15 +21,30 @@ const where = (space) => space?.machine ? `on ${space.machine}` : "on this machi
 
 const DOT = { working: "working", blocked: "blocked", done: "done", idle: "idle" };
 
+// Cmd/ctrl-enter in a textarea is a `secondary` submit, but the textarea also types the newline
+// (and the line's indent) it would for Enter, at the cursor. Take that back out, so cmd-enter only acts.
+export function dropEnterNewline(state) {
+  const text = state.value(), at = state.selected_range()?.start ?? text.length, typed = /\n[ \t]*$/.exec(text.slice(0, at));
+  if (!typed) return;
+  const back = at - typed[0].length;
+  state.set_value(text.slice(0, back) + text.slice(at));
+  state.set_selected_range({ start: back, end: back });
+}
+
 export class Dialog {
   init(_props, cx) {
     const p = props() ?? {};
-    this.context = String(p.context ?? ""); this.title = p.title ?? "";
+    this.context = String(p.context ?? ""); this.title = p.title ?? ""; this.heading = p.heading ?? "Ask the agent"; this.optionalNote = Boolean(p.optionalNote);
     this.note = ""; this.pick = null; this.error = null; this.sending = false; this.closed = false; this.confirm = false; this.choosing = false; this.copied = false;
-    this.input = TextareaState.new({ placeholder: this.context ? "Your note to the agent (optional)…" : "What do you want to ask?", rows: this.context ? 2 : 3 });
+    this.input = TextareaState.new({ placeholder: !this.context ? "What do you want to ask?" : this.optionalNote ? "Your note to the agent (optional)…" : "Your note to the agent…", rows: this.context ? 2 : 3 });
     this.input.set_auto_grow(this.context ? 2 : 3, this.context ? 4 : 6);
     this.input.on("change", (_e, cx) => { this.note = this.input.value(); this.error = null; this.confirm = false; cx.notify(); });
-    this.input.on("submit", (_e, cx) => this.send(cx));
+    // Enter is the textarea's own newline (it still fires a plain submit, ignored); cmd/ctrl-enter, a `secondary` submit, sends.
+    this.input.on("submit", (e, cx) => { if (e?.secondary) { dropEnterNewline(this.input); this.note = this.input.value(); this.send(cx); } });
+    // Whether the note has the keyboard: Y types a y there, and copies the context anywhere else.
+    this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
+    this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
+    this.typing = true;
     this.input.focus();
     cx.timer.after(600, () => this.input.focus());
     this.handle = cx.focus_handle();
@@ -58,11 +75,19 @@ export class Dialog {
     return list.find((a) => a.address === this.pick) ?? list.find((a) => a.focused) ?? list.find((a) => a.status === "idle") ?? list[0] ?? null;
   }
   text() { return [this.note.trim(), this.context.trim()].filter(Boolean).join("\n\n"); }
+  // The context (the review's comments, or the lines asked about) onto the clipboard; Copy reads "Copied" for a moment.
+  copy(cx) {
+    try { cx.write_to_clipboard(this.context); } catch (e) { this.error = `Copy failed: ${e}`; cx.notify(); return; }
+    const token = this.copied = Date.now();
+    cx.timer.after(1500, (cx) => { if (this.copied === token) { this.copied = false; cx.notify(); } });
+    cx.notify();
+  }
 
   send(cx) {
     const text = this.text(), agent = this.target();
     if (this.sending) return;
-    if (!text) { this.error = "Type a note first"; cx.notify(); return; }
+    // An ask needs a note (the lines alone don't say what to do with them); a review's comments do.
+    if (!text || (!this.optionalNote && !this.note.trim())) { this.error = "Type a note first"; this.input.focus(); cx.notify(); return; }
     if (!agent) { this.start(cx); return; }
     const busy = agent.status === "working" || agent.status === "blocked";
     if (busy && !this.confirm) { this.confirm = true; cx.notify(); return; }
@@ -119,10 +144,13 @@ export class Dialog {
       .on_key_down((e, cx) => {
         if (e.key === "escape") { this.close(); cx.stop_propagation(); }
         else if (e.key === "enter" && (e.modifiers?.platform || e.modifiers?.control)) { this.send(cx); cx.stop_propagation(); }
+        else if (e.key === "y" && !this.typing && this.context && !e.modifiers?.platform && !e.modifiers?.control && !e.modifiers?.alt) { this.copy(cx); cx.stop_propagation(); }
       })
+      // A click outside the note takes the keyboard from it, so Y copies.
+      .on_mouse_down("left", (_e, cx) => { this.handle.focus(); cx.notify(); })
       .size_full().min_h(0).p(18).gap(10).bg(t.popover).text_color(t.foreground).text_size(13)
       .child(h_flex().items_center().gap(8)
-        .child(div().text_size(15).font_semibold().child("Ask the agent"))
+        .child(div().text_size(15).font_semibold().child(this.heading))
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(this.title))
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
       // Who gets it: a dropdown showing the focused agent; open it to pick another in the space.
@@ -141,13 +169,13 @@ export class Dialog {
                       .child(div().text_size(10.5).text_color(t.dim).child(a.status))
                       .child(isTarget(a) ? svg("mods/reviewer/check.svg").size(12).text_color(t.accent) : div().w(12)))))
               : agentBox(agent, false)))
-      .child(Textarea.new(this.input).w_full().px(10).py(8).rounded(9).border_1().border_color(t.input).bg(t.background).text_size(12.8).text_color(t.foreground))
+      .child(div().w_full().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Textarea.new(this.input).w_full().px(10).py(8).rounded(9).border_1().border_color(t.input).bg(t.background).text_size(12.8).text_color(t.foreground)))
       // The context, read-only: what the caller built (a review, a hunk). Scrolls both ways.
       .when(Boolean(this.context), (el) => el.child(v_flex().flex_1().min_h(100).gap(4)
         .child(h_flex().items_center().gap(6)
-          .child(div().text_size(11).text_color(t.dim).child(`Sent after your note · ${contextLines.length} lines · read-only`))
           .child(div().flex_1())
-          .child(link("context-copy", this.copied ? "Copied" : "Copy", (_e, cx) => { try { cx.write_to_clipboard(this.context); this.copied = true; } catch (e) { this.error = `Copy failed: ${e}`; } cx.notify(); }, this.copied ? "check" : "copy")))
+          .child(div().text_size(11).text_color(t.dim).child("Press Y to copy"))
+          .child(link("context-copy", this.copied ? "Copied" : "Copy", (_e, cx) => this.copy(cx), this.copied ? "check" : "copy")))
         .child(div().id("ask-context-x").flex_1().min_h(0).rounded(8).border_1().border_color(t.border).bg(t.background).overflow_x_scrollbar()
           .child(v_flex().id("ask-context").h_full().min_w(contextWidth).overflow_y_scrollbar().p(8)
             .font_family(settings().font_family ?? "JetBrains Mono").text_size(11).text_color(t.muted).whitespace_nowrap()
@@ -158,7 +186,7 @@ export class Dialog {
       .when(Boolean(this.error), (el) => el.child(div().text_size(11.5).text_color(t.ansi1).child(this.error)))
       .child(h_flex().items_center().gap(8)
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(this.confirm ? t.blocked : t.dim)
-          .child(this.confirm && agent ? `${name(agent)} is ${agent.status}. Send anyway? The text is typed into its input now.` : agent ? `cmd-enter sends · goes to ${name(agent)} as one message` : "cmd-enter sends"))
+          .child(this.confirm && agent ? `${name(agent)} is ${agent.status}. Send anyway? The text is typed into its input now.` : "cmd-enter sends"))
         .child(button("ask-cancel", "Cancel", false, () => this.close()))
         .child(button("ask-send", this.sending ? "Sending…" : this.confirm ? "Send anyway" : agent ? "Send" : "Start agent", true, (_e, cx) => this.send(cx), this.sending)));
   }

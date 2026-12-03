@@ -5,8 +5,8 @@ colored (One Dark Pro by default), and the diff is reviewed like a pull
 request. Click a line to leave a comment on it, comments sit inline under
 their lines across any number of files, and "Submit review" sends them all,
 each with the lines it is about, to the agent running in the space as one
-message. It replaces `changes` in a layout; everything the shipped panel did
-(file list, diff, commit box) stays.
+message. It replaces `changes` in a layout; the shipped panel's file list and
+diff stay, its commit box does not (this is for reviewing, not committing).
 
 ![reviewer](preview.png)
 
@@ -24,44 +24,57 @@ fill, `foreground` text at 13px. Top to bottom:
   (300–420px wide, long details cut with an ellipsis, `popover` fill,
   6px padding, 8px corners, shadow) has three rows 2px
   apart, each 10px side and 7px top/bottom padding holding a 12px label
-  over an 11px `dim` detail — "working tree vs HEAD";
-  "e29daef · <subject>, plus uncommitted"; "everything on <branch> since
-  it left main" — with a 12px `accent` check on the current one; rows the
-  repo can't offer ("HEAD has no parent", "on main itself", "no main or
-  master branch") are at half opacity and inert. Under them, past a 1px
-  `border` line, an 11px `dim` caption "One commit on <branch>, on its
-  own" over the branch's own commits (`git log --first-parent -n100
-  <merge base>..HEAD`) when it has left its base, else "One commit, on its
-  own" over the last 100 (`git log --first-parent -n100`); first-parent, so
+  and nothing else ("Uncommitted"; "Last commit" followed by the commit's
+  short hash, 11px `dim` code font, on the same line; "vs main"), with a
+  12px `accent` check on the current one; rows the repo can't offer are at
+  half opacity and inert, with an 11px `dim` second line saying why ("HEAD
+  has no parent", "on main itself", "no main or master branch"). Under
+  them, past a 1px `border` line with 4px above and below and no caption,
+  the branch's own commits (`git log --first-parent -n100 <merge
+  base>..HEAD`) when it has left its base, else the last 100 (`git log
+  --first-parent -n100`); first-parent, so
   commits merged in show as their merge. Read each time the list opens,
   "Loading commits…" until then, in a list at most 280px tall that
-  scrolls: each row 5px top/bottom padding, an 11px `dim` short hash in
-  the code font, the subject (12px, cut with an ellipsis), the 10px
-  `muted` relative date and the check; its tooltip holds the hash, author,
-  date and subject. Hidden for a repo
+  scrolls: each row 5px top/bottom padding, a 14px checkbox (3px corners,
+  1px `border`, `accent` border, 20% fill and ✓ when ticked), an 11px
+  `dim` short hash in the code font, the subject (12px, cut with an
+  ellipsis) and the 10px `muted` relative date; its tooltip holds the hash,
+  author, date and subject. A click on the row reviews that commit alone
+  and closes the list. A click on the checkbox (`toggleCommit`) keeps the
+  list open and reviews a run of commits: ticking one outside the run
+  widens it to reach it, ticking the commits between too (a run is always
+  unbroken, as in a pull request's commit range); unticking an end shrinks
+  it, unticking one inside keeps the newer part, and unticking the only one
+  goes back to the default scope. A run is the commit scope with `sha`
+  "<oldest>..<newest>" (so drafts, reviewed marks and the remembered scope
+  are per run), diffed from the oldest's parent to the newest; the scope
+  box reads "N commits" and the agent is told "commits a..b (N commits)
+  together, against the parent of the first". Hidden for a repo
   without a commit. Then on the right `+added` in `ansi2` and `−deleted`
   in `ansi1` at 11px. With draft comments: a `dim` "Discard" link and a **Submit review
   · N** button (24px tall, 10px side padding, 6px corners, 12px medium,
-  `solid` background with `solid_foreground` text). With none and a diff
-  open: an "Ask about diff" button on the `raised` background.
+  `solid` background with `solid_foreground` text). With none, nothing:
+  there is no "Ask about diff" button (`reviewer.ask` does it).
 - **File list**, 28px rows, 6px padding, at most 200px tall then it
   scrolls: a status letter (A `ansi2`, D and U `ansi1`, M `blocked`), the
-  folder in `dim` then the name, one speech-bubble button (`comment.svg`)
-  per file, `+n` and `−n` on the right. With no drafts the bubble is an
-  18px `muted` 12px icon (`hover` background on hover); with drafts it
-  becomes a badge, the count at 10px beside a 10px icon on `accent` at 20%
-  alpha (33% on hover). Its tooltip reads "Comment on the whole file" or
-  "2 draft comments · click to comment on the whole file", and a click
-  does that either way. The open file has the `selected`
+  folder in `dim` then the name, `+n` and `−n` on the right. A file with
+  draft comments has a badge before the counts: the count at 10px beside a
+  10px `comment.svg` on `accent` at 20% alpha (33% on hover), tooltip "2
+  draft comments · click to go to the first"; a click scrolls the diff to
+  that file's first comment (to the middle), opening the file if it was
+  folded. A file without drafts shows no icon. The open file has the `selected`
   background; hover is `hover`.
 - **Diff**, in the terminal's font (`font` in settings, JetBrains Mono
   when unset) one size under the terminal's (`font_size` minus one, 13px
   when unset; `props.font_size` overrides), rows 1.8× the size (23px at
   13px), scrolling both ways:
-  - Hunk headers (`@@ -1,13 +1,16 @@`) on the `raised` background in `dim`.
-  - A right-aligned line-number column in `dim`, sized to the largest line
-    number (new-file numbers for added and context lines, old-file numbers
-    for removed lines), then a 16px sign column.
+  - Hunk headers (`@@ -1,13 +1,16 @@`) on the `raised` background in `dim`,
+    only when the file's unchanged lines could not be filled in (else a fold
+    row stands for each, see Unchanged lines).
+  - Two right-aligned line-number columns in `dim`, each sized to the
+    largest line number with 6px on the right: the old file's number (blank
+    on an added line), then the new file's (blank on a removed line), then a
+    16px sign column.
   - Added rows tinted with the palette's `added` color (`#98c379` in One
     Dark Pro) at 48/255 alpha, removed rows with `removed` (`#e06c75`) at 48;
     the gutter of those rows carries the same color at 38 alpha, the sign
@@ -76,43 +89,60 @@ fill, `foreground` text at 13px. Top to bottom:
     their tint rises to 92 alpha (context rows get `selected`), and their
     number turns `foreground`. Lines that already have a comment carry the
     border at 40% alpha.
-  - **Inline comments**: under the last line they cover, a box indented
-    42px: 8px corners, 1px `accent` border at 40% alpha, `surface` fill,
-    a 10px `dim` label "Comment · lines 5–7 · click to edit" and the text
-    at 11px, wrapping to the panel's width.
-  - Bottom right, while a diff is open and nothing is drafted: a 10px
-    `dim` hint "Click a line to comment · right-click to ask" on a
-    translucent `raised` pill.
-- **Comment box**, a 300px card floating over the top-right of the diff
-  while it is open (12px from the top, 14px from the right), so the rows
-  never shift: `surface` at 92% alpha so the rows show faintly through,
-  1px `border`, 10px corners, large shadow, 10px padding, 8px
-  between rows, UI font): a semibold title "Comment" or "Edit comment", a
-  16px circled "?" in `dim` beside it whose tooltip holds the how-to (a
-  click shows the same text in a `raised` block under the location line
-  and turns the "?" `accent`; a second click hides it)
-  ("Click a line to widen the range; click a highlighted line to clear
-  it." — whole file: "Click a line to comment on lines instead."; none
-  when editing — and "Enter adds, shift-enter starts a new line, Esc
-  cancels."), and a 20px × on the right (tooltip "Close (Esc)"); an 11px
-  `dim` line "auth.js · lines 5–7" (a single line reads "line 14", a whole
-  file "whole file (added, binary)", lines gone from the diff "those lines
-  are no longer in the diff"); the textarea (4 rows growing to 14, 8px
-  corners, 1px `input` border, `background` fill, placeholder "Leave a
-  comment on these lines…"); then **Add comment** / **Save** (26px,
-  `solid`, tooltip "Enter"), "Cancel" in `dim` (tooltip "Esc"), and when
-  editing "Delete" in `ansi1` at the far right. No hint text sits in the
-  box itself. Enter is the textarea's submit; a submit with shift held is
-  ignored, since the textarea inserts the newline itself. On a panel under
-  600px wide the same box is a strip under the diff instead (full width,
-  1px `border` above). While a comment is being edited its card stays in
-  the diff as a live preview: full `accent` border, the caption "Comment ·
-  line 14 · editing" in `accent`, and the text as it is typed in the box
-  ("(empty)" in `dim` when cleared); it resizes with the text.
-- **Commit bar**: a 32px input "Commit message" (1px border, `accent`
-  while focused) and a 32px Commit button (`solid` when there is a message
-  and a repo, `raised`/`dim` otherwise). An error line in `ansi1` above it
-  when something fails.
+  - **Inline comments**: under the last line they cover, a card inset 14px
+    from each side, 6px above and below: 6px corners, 1px `border`,
+    `surface` fill. Its 32px header strip (`raised`, 10px sides, 8px gaps,
+    12px; `cardHead()`) holds the fold toggle (14px `dim` Lucide
+    `fold-vertical`, arrows pointing in at a line, while open;
+    `unfold-vertical` while folded; chevrons were tried and read as × at
+    this size), a 14px `comment.svg` in `accent`, and "lines 5–7" in `muted`
+    (no author, badge or path: it is a local review of an agent's work, and
+    the file header names the file). Open, a 1px `border` line under the
+    header and then the text in the code font at the diff's size with a
+    1.5× line height, 12px sides, 8px above and 10px below, wrapping; the
+    card's height is computed from that (`commentHeight`). Folded, the
+    header alone, followed by the text's first line in `muted`, truncated.
+    Comments start open; a click on the toggle folds or opens one, kept in
+    `closedComments` for the session. At the header's right, open or folded,
+    two 24px buttons (5px corners): a 14px Lucide `pencil` in `dim`
+    (`hover` fill) that edits the comment, and a 14px `trash-2` in `ansi1`
+    (`ansi1` at 0x22 on hover) that deletes it when held for `HOLD_MS`
+    (700 ms): while held the card's border turns `ansi1` and the button
+    fills from the bottom with `ansi1` at 0x55, redrawn every 40 ms; let
+    go early and nothing happens, and a short press shows "Hold to delete"
+    (11px `ansi1`) before the buttons for 1.6 s. The rest of the card does
+    nothing on a click. A row holds no handlers, so the diff's mouse down
+    works out which button was pressed from where (`cardButton`: the
+    press's place within the item and the diff's width from the event's
+    `bounds`); the hold runs from the press, the edit and the toggle from
+    the row's click.
+- **Comment box**, the same card (accent border instead of `border`),
+  opened in the diff under the lines it is about (a whole-file comment, or
+  one whose lines are gone, at the top of its file), the rows below moving
+  down for it. Its header strip has no toggle: the comment icon and "lines
+  5–7" (a single line reads "line 14", a whole file "whole file (added,
+  binary)", lines gone from the diff "those lines are no longer in the
+  diff"), then on the right an 18px circled "?" whose tooltip holds the
+  how-to (a click shows the same text at 11px `dim` above the textarea and
+  turns the "?" `accent`; a second click hides it) ("Drag across lines to
+  comment on a range." — whole file: "Click a line to comment on lines
+  instead." — and "Enter starts a new line, cmd-enter saves, Esc
+  cancels.") and, when editing, the card's red trash (hold to delete,
+  tooltip "Hold to delete"; its own mouse down and up drive the hold, the
+  border turning `ansi1` as on the card). No ×: Cancel closes. Under a 1px line, 10px
+  padding and 8px gaps: the textarea (4 rows growing to 14, 6px corners,
+  1px `input` border, `background` fill, placeholder "Leave a comment on
+  these lines…"), then a row with "Cancel" in `dim` (tooltip "Esc") and
+  **Add comment** / **Save** (26px, `solid`, tooltip "⌘Enter") at the right;
+  no Copy and no Delete link (the trash deletes). Enter is the
+  textarea's own newline; cmd/ctrl-enter, which the textarea reports as a
+  `secondary` submit, saves (a plain submit, from Enter, is ignored); Esc,
+  caught by the panel's key handler, closes the box without saving. The comment being edited gives up
+  its place in the diff to the box. A box that would open below the view
+  scrolls it to the middle.
+- **No commit bar**: the clone's commit input and button are removed.
+  When something fails, an error line in `ansi1` (11px, 1px `border`
+  above) sits at the bottom.
 
 ## How it behaves
 
@@ -158,40 +188,86 @@ fill, `foreground` text at 13px. Top to bottom:
   to no hunk. The diff's context and `+` lines must match the file at
   their numbers, else (the file changed since the diff was read) nothing
   is filled; also not for a deleted file, a diff cut at 1,500 lines, or a
-  file over 30,000 lines or 2 MB. Each run of them is folded into one row
-  (`raised` at half alpha, `dim` text, "⋯" in the gutter, "N unchanged
-  lines · click to show"; a run of 1–2 lines is just shown). A click opens
-  that fold until another file is picked. A **Full file** toggle in the
-  header, left of the counts, opens them all: a 24px square icon button
-  (1px `border`, 6px corners, 13px Lucide icon in `dim`; only when the file
-  has folds) showing what a click does, `unfold-vertical` (tooltip "Show
-  the whole file") while folded and `fold-vertical` ("Fold the unchanged
-  lines") on, with an `accent` border, icon and tint while on; it is remembered in shared
-  `reviewer.full`. Folds holding a commented line or the comment box's
-  lines stay open. "Ask about diff" sends the hunks only. Highlighting
+  file over 30,000 lines or 2 MB. Each run of them is folded (a run of 1–2
+  lines is just shown), like GitLab: a fold keeps how many lines show from
+  its top and from its bottom, and its hidden middle is one row, a row plus
+  8px tall, `accent` at 0x12 alpha with 1px `accent`/0x26 lines above and
+  below. Its gutter (`accent`/0x1a) holds the buttons side by side, each a
+  14px `accent` Lucide icon on an equal share of the gutter: `arrow-up`
+  shows the 15 lines over the code below, `arrow-down` the 15 under the code
+  above (only up at the file's start, only down at its end), and with 15 or
+  fewer hidden lines a lone `unfold-vertical` shows them all. The rest of the
+  row reads "N hidden lines" in `dim`, then the next hunk's function context
+  (the text after its second `@@`) in `muted`; a click there shows the whole
+  fold, a right-click asks about that hunk. A row can't hold handlers, so the
+  fold is one item (`z:<gap>:<path>`) and the diff's own mouse-down records
+  where the press landed (`local_position.x` over the zoom) to pick the
+  button. With the file filled in, the `@@` header rows are left out: the
+  fold row stands for them, and an open fold runs on into the hunk. What is
+  opened lasts until the view is rebuilt for another file set or Full file is
+  toggled. A **Full file** toggle in the
+  header, left of the counts, opens all of one file's folds: the file
+  that fills most of the visible diff (`mainFile()`: its header and rows
+  overlapping the view, measured from the scroll offset), so the button
+  acts on what is being read, never on every file at once. A 24px square
+  icon button (1px `border`, 6px corners, 13px Lucide icon in `dim`; shown
+  while any file has folds, and at 45% opacity and inert, tooltip "Nothing
+  folded in <name>", when the file most in view has none, such as an added
+  file) showing what a click does for it,
+  `unfold-vertical` (tooltip "Show the whole of <name>") while folded and
+  `fold-vertical` ("Fold the unchanged lines of <name>") on, with an
+  `accent` border, icon and tint while on. The state is per file, for the
+  session (`fullFiles`). Toggling keeps the place: the first code row (or
+  header) at the top of the view before the rebuild is scrolled back to the
+  top after it, so the lines opening above don't push the view to another
+  file. Folds holding a commented line or the comment box's
+  lines stay open. `reviewer.ask` sends the hunks only. Highlighting
   keeps one tokenizer state for the new side and another for removed lines.
-- **Click a diff row** to open the comment box on that line. With the box
-  open and empty, **click a row outside the highlight** to widen the
-  comment to the range between them, or **click any highlighted row** to
-  clear the selection and close the box. **Click a hunk header** to target
-  the whole hunk. **Esc**, the ×, or Cancel closes it too. The keyboard
+- **Unified or split view**: left of Full file, a 24px control of two
+  26px icon buttons (1px `border`, 6px corners), Lucide `rows-2` (tooltip
+  "Unified view") and `columns-2` ("Split view: old on the left, new on
+  the right"), the shown one `accent` on `accent` at 0x22; shared
+  `reviewer.split` (true: split), so every copy follows, and
+  `reviewer.split` toggles it. In the split view each item is a pair of
+  rows (`pairRows`): a run of removed lines and the run of added lines
+  after it pair up line by line, as GitHub's split diff does, the shorter
+  side padded with blanks (`raised` at 0x66); unchanged, filled-in and
+  header rows sit on both sides. Each side has one number column (the old
+  number on the left, the new on the right), the sign column and the code,
+  wrapped to half the diff (`halfCols()`), a 1px `border` line between
+  them; the pair is as tall as its taller side. Folds, comments, the
+  comment box and file headers stay full width; a comment goes under the
+  pair holding its last line. A press, drag or right-press picks the row of
+  the side under the pointer (`sideRow`: left of the middle the old line,
+  right of it the new, the other when that side is blank).
+- Between one file and the next a 22px empty gap, with a 1px `border` line
+  closing the file above, so a scroll shows where a file ends.
+- **Pick lines by pressing on them**: press and release on a row to open
+  the comment box on that line; press and **drag** across rows to pick a
+  range, which is highlighted (the 2px `accent` border and stronger tint)
+  as the pointer moves, and release to open the box on it. A press on a
+  hunk header picks its hunk. The list's rows can't hold handlers, so the
+  diff's own mouse down, move and up (`pressDiff`, `dragDiff`,
+  `releaseDiff`) find the row under the pointer (`itemAt`: the local y over
+  the zoom plus the scroll offset, searched in `tops`), and the row's own
+  `on_item_click` does nothing for lines. A release outside the diff ends
+  the pick at the next move. Text already typed in an open box moves with
+  it to the newly picked lines. **Esc**, the ×, or Cancel closes it. The keyboard
   goes to the textarea when the box opens (and again 300 ms later). The
   list does not scroll: what was clicked is on screen, and a scroll made
-  the rows jump. Only a whole-file comment scrolls to the top of the diff,
-  where its card sits.
-- **Comment on a whole file**: the speech bubble on a file row opens the
-  box with the target "whole file" (and opens that file's diff). It is the
-  way to comment on a file whose diff has no lines to click (an image, a
-  binary, "No text diff available"). Such comments are drawn first in that
-  file's diff, labelled "whole file", and never orphan. Clicking the bubble
-  again with an empty box closes it; clicking a diff line while it is open
-  turns it into a line comment.
-- **Add comment** (button, Enter in the textarea, or cmd/ctrl-enter) saves
+  the rows jump, unless the box would open below the view.
+- **No new whole-file comments**: the tree's comment icon only goes to a
+  file's comments. A whole-file comment kept from an older version still
+  shows first in its file's diff, labelled "whole file", and can be edited
+  or deleted; clicking a diff line while editing it turns it into a line
+  comment.
+- **Add comment** (the button, or cmd/ctrl-enter in the textarea) saves
   it: the box appears inline under the last line, the file list shows the
   count, the header shows "Submit review · N". Comments can be added on
   several files; switching files keeps them.
-- **Click an inline comment** to edit it: the box opens with its text and
-  lines, Save replaces it, Delete removes it.
+- **The pencil on an inline comment** edits it: the box opens with its text
+  and lines, Save (or cmd/ctrl-enter) replaces it, Esc or Cancel leaves it as
+  it was, and holding the trash removes it.
 - Drafts survive a reload of the mod and a restart: they are kept in
   shared state `reviewer.drafts` per repo, machine and scope (key
   `<machine>:<root>:<scope>`, the scope being `work`, `last`, `branch` or
@@ -201,34 +277,59 @@ fill, `foreground` text at 13px. Top to bottom:
   diff (edited again on disk) stays in the draft and is sent with the two
   lines it remembers, but isn't drawn inline until the lines are back.
 - **Submit review · N** builds one message and hands it to the send
-  dialog titled "Review · N comments": a header naming the repo (and the
-  machine when remote) and the scope in words ("uncommitted changes" /
+  dialog headed "Submit review", titled "N comments". The format follows herdr-reviewr
+  (github.com/persiyanov/herdr-reviewr): no headings or markdown. It
+  starts `Worktree: <repo>` (with ` (on <machine>)` when remote) and
+  `Reviewing: <scope in words>` ("uncommitted changes" /
   "the last commit (e29daef, "<subject>") plus the uncommitted changes" /
   "all changes on branch <b> since it left main (merge base abc1234),
   committed or not" / "commit abc1234 ("<subject>") on its own, against
-  its parent"), then per comment, sorted by file and line, a
-  `### path, lines a-b` heading, the lines as `<number> <+|-|space> <text>`,
-  and `Comment: <text>`; a whole-file comment comes first for its file
-  under `### path, whole file (added, binary)` (status and counts, no
-  lines). Send in the dialog (or the direct fallback) sends
+  its parent"), then a blank line and one block per comment, sorted by
+  file and line, blocks apart by one blank line. A block is the location
+  line `path:3` or `path:3-7` (new-file numbers; when every picked line is
+  a removed one, old numbers and ` (removed)`), then the picked lines only,
+  each as its sign (`+`, `-` or a space) and its text with no number and no
+  `@@` header (`snippet()`), then the comment's text with `\r` dropped,
+  each line's trailing space trimmed and blank lines removed, so a blank
+  line only ever starts the next block. A whole-file comment's block is
+  `path (whole file, added, binary)` and the text. A comment whose lines
+  have left the diff sends the lines saved with it (`lines`, in the same
+  form). Send in the dialog (or the direct fallback) sends
   it; the dialog then sets shared `reviewer.sent`, and the panel
   clears the drafts. Cancelling the dialog keeps them. **Discard** drops
   them without sending.
-- **Ask about diff** (no drafts) sends the whole open diff the same way,
-  titled `path:1-16`. **Right-click a row** asks about that one line at
-  once; a hunk header asks about the hunk.
+- **`reviewer.ask`** (no drafts) sends the whole open diff the same way,
+  titled `path:1-16`. **Right-press on a row** and release to ask about
+  that line, or **drag with the right button** across rows (highlighted as
+  for a comment) and release to ask about all of them; the diff's own right
+  mouse down, move and up drive it like the left (`pressDiff(e, cx,
+  "right")`, `releaseDiff` calling `askAbout` with the picked rows). A
+  right press on a hunk header or a fold row asks about the hunk at once.
 - **The send dialog** (`dialog.js`) is this mod opened as an overlay of
   itself (680×560 with context, 560×250 without), the window dimmed
-  behind it: a title "Ask the agent" with the caller's title in `dim` and
+  behind it: a heading, "Submit review" for a review (the caller's
+  `heading`) else "Ask the agent", with the caller's title in `dim` ("2
+  comments" for a review, the file and lines for an ask) and
   "Esc" at the right; a **To** row with a select-looking box naming the
   focused agent (else an idle one, else the first in the space) with its
   status dot and word, and, with several agents, a chevron that opens a
   `Popover` list with a check on the target; a note textarea (2 rows
-  growing to 4 with context); the context, read-only, captioned "Sent
-  after your note · N lines · read-only" with a Copy link (copy icon,
-  "Copied" with a check once clicked), scrolling both ways; a bottom row
-  with the hint "cmd-enter sends · goes to <agent name> as one message",
-  Cancel and **Send**. Send pastes note and context as one message with
+  growing to 4 with context; placeholder "Your note to the agent…" for an
+  ask, where Send with an empty note shows "Type a note first" and puts the
+  keyboard back in it, and "Your note to the agent (optional)…" for a
+  review, the caller passing `optionalNote`); the context, read-only, with no caption: above
+  it on the right, "Press Y to copy" in 11px `dim` and a Copy link (copy
+  icon, "Copied" with a check for 1.5 s once used), scrolling both ways; a
+  bottom row with the hint "cmd-enter sends", Cancel and **Send**. Y (no
+  modifiers) copies the context while the note doesn't have the keyboard:
+  the textarea's focus and blur events track that, and a press anywhere in
+  the dialog outside the note (whose wrapper stops the press) gives the
+  keyboard to the dialog itself. Enter is a newline in the note: the textarea fires a
+  plain submit on it too, which is ignored; only a `secondary` submit
+  (cmd/ctrl-enter) sends. The textarea types a newline (and the line's
+  indent) at the cursor for cmd-enter as well, so on that submit
+  `dropEnterNewline` takes it back out (the comment box does the same):
+  cmd-enter only acts, and a note left empty stays empty. Send pastes note and context as one message with
   `hc send` (asking "Send anyway" first when the agent is working or
   blocked, then `--force`), closes, toasts "Sent to …", sets the `sent`
   shared key and focuses the agent's pane. With no agent in the space,
@@ -248,7 +349,7 @@ fill, `foreground` text at 13px. Top to bottom:
   it short at this size. Consider sending fewer comments at a time."
 - Key commands: `reviewer.submit`, `reviewer.ask`,
   `reviewer.clear` (discard drafts), `reviewer.scope` (next
-  scope), `reviewer.full` (Full file on or off). They reach shown copies only.
+  scope), `reviewer.full` (Full file on or off for the file most in view). They reach shown copies only.
 - Another mod opens a file's diff by setting shared `reviewer.open` to
   `{ id, at: Date.now(), path, on, ref? }` (an absolute path on machine `on`,
   null for local; the repo folder itself selects no file). With `ref`
@@ -276,8 +377,8 @@ fill, `foreground` text at 13px. Top to bottom:
   `main.js` keeps the clone's structure: `location()` keyed on the focused
   pane's `cwd` and machine, `refresh` (git `rev-parse`, `status
   --porcelain=v1 -z`, `diff --numstat`), `load` (git `diff HEAD -- path`,
-  or `readTextFile` for untracked files), the `v_virtual_list` diff and the
-  `InputState` commit box.
+  or `readTextFile` for untracked files), the `v_virtual_list` diff (the commit box is
+  dropped).
 - `highlight.js`: `languageOf(path)` maps an extension to a tokenizer
   language (js/ts/jsx/tsx/mjs/cjs → `js`; rs; py; go; c/h/cpp/cc/hpp/m →
   `c`; java/kt/scala/cs → `java`; rb; php; sh/bash/zsh/fish, Dockerfile,
@@ -316,7 +417,7 @@ fill, `foreground` text at 13px. Top to bottom:
   submit time).
 - `v_virtual_list("changes-diff", items.length, sizes, key, render)` with
   `on_item_click` (keys `r:<row>` and `c:<comment id>`) and
-  `on_item_secondary_click` (quick ask). A `TextareaState` for the
+  the diff's own right mouse down and up (ask about the picked lines). A `TextareaState` for the
   comment, created in `init`, with `submit` → `addComment`.
 - `ask.js`: `pickAgent()`, `ask({ title, context, sent })` → opens this
   mod as a dialog overlay with props `{ dialog: true, title, context,
@@ -340,22 +441,19 @@ fill, `foreground` text at 13px. Top to bottom:
   the 24-span cap. Keep it that way.
 - A handler registered inside the row renderer throws at run time, and a
   row may hold no retained state (no textarea). Rows have no buttons; every
-  click comes through the list's `on_item_click` with the row's key, and
-  the comment box lives outside the list, floating over its top-right
-  corner (a column on the left made the rows jump sideways whenever it
-  opened, a column on the right narrowed the diff; scrolling the clicked
-  row to the middle made the rows jump vertically, so that went too). It
-  covers the right end of the rows under it; long lines run beneath.
-  Every press inside the box stops propagating (mouse down, mouse up and
-  click), or a press on Add would also reach the row under the box and
-  reopen it the moment it closed. Two
-  other placements were tried and dropped: a strip docked above the commit
-  bar (far from the lines, and the edited comment showed twice), and an
-  inline box mirroring an invisible textarea (the textarea never reports
-  its cursor, arrow keys never reach the panel, so the drawn caret lied).
-  The list's scroll offset can't be read either, so the column can't line
-  up with the clicked row, and nothing is done about it: the rows stay
-  put, which matters more.
+  click comes through the list's `on_item_click` with the row's key. The
+  comment box is therefore not a row: the list holds an empty `editor`
+  item (`e:<path>`) where it goes, as tall as the box last measured
+  (`boxH`, from the box's `on_size_change`, 160 until then), and the box
+  is drawn absolute over the diff column at that item's top minus the
+  scroll offset (`tops`, prefix sums of the item heights), redrawn like
+  the sticky header (every wheel event, a 100 ms poll). Every press inside
+  the box stops propagating (mouse down, mouse up and click), or a press
+  on Add would also reach the row under the box and reopen it the moment
+  it closed. Earlier builds floated it as a card over the top-right of
+  the diff because the offset couldn't be read then; a strip docked at the
+  bottom and a box mirroring an invisible textarea were also tried and
+  dropped (the textarea never reports its cursor, so the drawn caret lied).
 - Comment heights are estimated (0.62 em per character); a
   comment with very long words may wrap one line more than estimated and
   clip its last line. Keep comments short or widen the panel.
@@ -371,7 +469,7 @@ fill, `foreground` text at 13px. Top to bottom:
 - Remote spaces: every `exec`/`readTextFile` passes `{ on }`; the message
   says "(on machine)" after the path so the agent knows where the file is.
 - Limits from the clone: 1,000 files, 1,500 diff lines, 4,000 characters
-  per line; 400 rows per "Ask about diff". Unchanged lines are filled in
+  per line; 400 rows per `reviewer.ask`. Unchanged lines are filled in
   for files up to 30,000 lines and 2 MB.
 
 ## Done when
@@ -395,19 +493,20 @@ fill, `foreground` text at 13px. Top to bottom:
   in the header. Clicking the box reopens it for editing; Delete removes it.
 - After switching to another changed file and adding a comment there, the
   header reads "Submit review · 2" and each file shows its own badge.
-- Submit review opens the send dialog titled "Review · 2 comments"
-  whose context lists both comments under `### path, lines` headings with
-  the quoted lines; after Send, the drafts are gone and the agent's
+- Submit review opens the send dialog headed "Submit review", "2 comments"
+  whose context lists both comments as `path:line` blocks with their
+  lines; after Send, the drafts are gone and the agent's
   terminal (`hc read <t>`) shows the message.
 - Cancelling the dialog keeps the drafts; Discard removes them.
-- Right-clicking a row opens the dialog for that one line.
+- Right-clicking a row opens the dialog for that one line; a right drag over
+  three rows opens it for those three.
 - The mod needs nothing else installed: the dialog is its own overlay.
 
 ## Later additions (0.6.1-0.7.0)
 
 - `mod.json` has `"title": "Reviewer"` and `"overlay": { "kind": "dialog", "width": 0.75, "height": 0.9 }`
-  so `mod.open:reviewer` pops it up; as an overlay (`props().overlay` set) it
-  has no commit bar, Esc closes it, and it closes after a send.
+  so `mod.open:reviewer` pops it up; as an overlay (`props().overlay` set)
+  Esc closes it, and it closes after a send.
 - Each send carries a unique id: the dialog sets shared `reviewer.sent` to
   `{ id, at }`; the panel that started it drops exactly the drafts under the
   draft key it captured, then closes if it is an overlay.
@@ -415,7 +514,6 @@ fill, `foreground` text at 13px. Top to bottom:
   refresh (skipped on Windows; counted on open there).
 - Shared `reviewer.last` (`machine:root` -> path) reopens the last file
   picked; `repoKey()` / `remember()` serve it and `reviewer.scope`.
-- The comment box has Copy (the target rows' code, no headers, numbers or signs).
 - The file list is a folder tree (`treeRows()`, single-child chains merged,
   folders collapse); at 900px or wider it is a 280px column right of the diff.
 - `mod.json` has `"focusable": true`: `nextCommand()` yields `"focus"` when `pane.go` lands on the panel (focus the box if open, else the root handle); a click on the root outside the inputs focuses it too.
@@ -427,11 +525,34 @@ fill, `foreground` text at 13px. Top to bottom:
   a file whose diff text hash is unchanged is left alone) into `this.docs`
   (path -> `{ lines, rows, gaps, index, raw, fp, unfolded }`). `rebuild()`
   makes one list: per file a header item (`h:<path>`), whole-file comments, the
-  rows (`r:<i>:<path>`), folds (`f:<gap>:<path>`) and comments (`c:<id>`). Files
+  rows (`r:<i>:<path>`), folds (`z:<gap>:<path>`) and comments (`c:<id>`), with
+  a 22px gap item (`s:<path>`) before every header but the first. Files
   scroll in tree order (`ordered()`). A list row can hold one click only (a
-  handler inside the renderer throws), so the header click folds the file; the
-  Viewed button is in a bar above the list for `topFile()` (the file at the
-  scroll offset, polled every 300 ms), and a checkbox sits in each tree row.
+  handler inside the renderer throws), so the header's reviewed eye (15px
+  Lucide `eye` in `dim`, outlined, after the chevron; once the file is
+  marked, `eye-filled.svg` in `accent`: the same eye filled, its pupil cut
+  out with `fill-rule="evenodd"`) is told from the rest of the header by
+  where the press landed (`pressX` within `HEAD_BOX`): the eye marks the
+  file reviewed (the stored mark is still called viewed), the rest folds it.
+  The same eye sits before each tree row's status letter (tooltip "Mark as
+  reviewed" / "Reviewed · click to unmark"). A reviewed header reads
+  "Reviewed" (or "Reviewed · click to show" when folded) in `accent`, and
+  the toolbar's count "N files · M reviewed". Right after the path (which
+  no longer stretches; a spacer after the button does), an 18px button
+  with a 12px `copy.svg` in `dim` (`hover` fill) copies the repo-relative
+  path with `cx.write_to_clipboard` and shows `check.svg` in `accent` for
+  1.5 s. Its place is worked out from the path's length (`HEAD_PATH_X` +
+  length × 0.6 em at 12px + 8px, ±5px), the font being monospaced.
+- Sticky header (no separate file bar): `sticky()` finds the last header item
+  above the scroll offset; while that header has scrolled off, a copy of it
+  (the same `item()` element, `shadow_md`) is drawn absolute over the top of
+  the diff column (which clips), at `min(0, end - offset - HEAD_H)`, `end`
+  being the top of the next file's gap item, so the next file pushes it up.
+  It redraws on every wheel event over the diff and from a 100 ms poll when
+  the offset moved (a scrollbar drag). Presses on it stop there (down, up and
+  click); a click acts like the header's and then scrolls the file's own
+  header to the top. `topFile()` (the tree highlight, `reviewer.ask`) is
+  polled with it.
 - Viewed: shared `reviewer.viewed` (`machine:root:scope` -> { path: fp }), fp =
   hash of the file's diff text. `isViewed` is true while the diff still hashes to
   the mark; `setDoc` drops a stale one. A viewed file is folded unless opened
@@ -439,7 +560,7 @@ fill, `foreground` text at 13px. Top to bottom:
   are all viewed is closed unless `openDirs` has it.
 - The tree is a column on `side()`: shared `reviewer.side`, else `props.tree_side`,
   else left (`reviewer.side` toggles). Narrow views keep it above the diff.
-- `reviewer.ask` and the header's Ask ask about the file at the top.
+- `reviewer.ask` asks about the file at the top.
 
 ## A pane of its tab (0.11.0)
 

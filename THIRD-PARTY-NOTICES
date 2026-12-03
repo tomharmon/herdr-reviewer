@@ -33,8 +33,9 @@ pane); its win-*.svg icons are unmodified copies.
 The SVG icons in mods/reviewer (changes.svg, check.svg, chevron-down.svg,
 comment.svg, copy.svg) are from Lucide (https://lucide.dev), as shipped with
 Herdr; fold-vertical.svg, unfold-vertical.svg, own-tab.svg
-(square-arrow-out-up-right) and back.svg (undo-2) are from Lucide's own
-repository.
+(square-arrow-out-up-right), back.svg (undo-2), arrow-up.svg,
+arrow-down.svg, pencil.svg, trash.svg (trash-2), eye.svg, rows-2.svg and
+columns-2.svg are from Lucide's own repository; eye-filled.svg is Lucide's eye, filled.
 
 ISC License
 

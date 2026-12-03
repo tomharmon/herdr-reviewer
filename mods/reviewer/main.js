@@ -3,20 +3,22 @@
 //
 // Changes, for code review: the diff rows are syntax colored (highlight.js,
 // palette.js), and the diff is reviewed like a pull request: click a line
-// (two clicks for a range, a @@ header for its hunk) to open the comment
+// (or drag across lines for a range, a @@ header for its hunk) to open the comment
 // box, add the comment, and it sits inline under those lines; comments can be
 // added on several files; the comment icon on a file row comments on the
 // file as a whole (an image, a deleted file). "Submit
 // review" sends every comment with its
 // lines to the space's agent as one message (ask.js); right-click a line to
 // ask about it at once instead. Esc closes the comment box.
-// The comment box is a card floating over the top-right of the diff (a
-// strip under it when the panel is narrow), so the rows never move: a
-// list row may hold no input, so the box can't sit between the lines.
+// The comment box opens inline under the lines it is about: a list row may
+// hold no input, so the list keeps a gap of its height there and the box is
+// drawn over the gap, following the scroll.
 // The unchanged lines between hunks (and before the first, after the
-// last) are read from the file and folded into a "N unchanged lines" row:
-// a click opens that fold, and "Full file" in the header opens them all
-// (remembered in shared "reviewer.full"), so the whole file scrolls.
+// last) are read from the file and folded into one row each, like
+// GitLab's: in its gutter ↑ shows 15 more over the code below and ↓ 15
+// more under the code above, or ↕ alone the last few; a click on the rest
+// of the row shows them all, and "Full file" in the header opens all of
+// them in the file that fills most of the view (for the session).
 // Keys: "reviewer.submit", "reviewer.ask" (about the whole
 // diff), "reviewer.clear" (drops the draft comments), "reviewer.full"
 // (folds or unfolds the unchanged lines); in the send
@@ -36,12 +38,12 @@
 //          font_size: px (default: the terminal's font size minus one),
 //          base: the branch reviews are against (default: origin/HEAD, else main, else master) }.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, Scrollbar, v_virtual_list, VirtualListScrollHandle, Popover } from "gpui-base";
+import { v_flex, h_flex, TextareaState, Textarea, Scrollbar, v_virtual_list, VirtualListScrollHandle, Popover } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, nextCommand, props, shared, setShared, closeOverlay, run, layout } from "herdr";
 import { tokenize, languageOf } from "./highlight.js";
 import { ask } from "./ask.js";
 import { palette } from "./palette.js";
-import { Dialog } from "./dialog.js";
+import { Dialog, dropEnterNewline } from "./dialog.js";
 
 function location() {
   const space = spaces().find((s) => s.active), f = focused();
@@ -63,14 +65,26 @@ const SCOPES = ["work", "last", "branch"];
 const LOG_SIZE = 100;
 // From this width the file list is a column beside the diff, not a strip above it.
 const WIDE = 900, LIST_WIDTH = 280, HEAD_H = 34, MAX_DOCS = 150;
-const OPEN = "reviewer.open", OPEN_TTL = 30_000, FULL = "reviewer.full", WRAP = "reviewer.wrap", HOMES = "reviewer.homes", BACK = "reviewer.back";
+// The space between one file's last line and the next file's header.
+const FILE_GAP = 22;
+// Where a file header's reviewed eye is, across the header (layout px), with some slack for the click.
+const HEAD_BOX = [22, 52];
+// Where a file header's path starts (after the chevron, the eye and the status letter), and its copy button's size.
+const HEAD_PATH_X = 74, COPY_SIZE = 18;
+// A comment card's header strip, and how far its fold toggle reaches past the card's left edge (it sits at commentInset()).
+const CARD_HEAD = 32, CARD_TOGGLE = 32;
+// How long the trash button is held to delete a comment, in ms.
+const HOLD_MS = 700;
+const OPEN = "reviewer.open", OPEN_TTL = 30_000, WRAP = "reviewer.wrap", SPLIT = "reviewer.split", HOMES = "reviewer.homes", BACK = "reviewer.back";
 // Diff lines shown at most; with the unchanged lines filled in, file lines at
 // most (a bigger file shows its hunks only). A fold this short is just shown.
 const DIFF_LINES = 1500, FILE_LINES = 30000, FILE_BYTES = 2_000_000, SHORT_GAP = 2;
+// Lines an arrow on a fold shows per click.
+const STEP = 15;
 // Flags for the automatic git reads (the same ones Herdr's Changes panel
 // uses): never take index.lock, which an agent's commit may need at the same
 // moment; never start a repo's fsmonitor just because it got focus; never
-// rewrite the index from git diff. Clicked actions such as commit run as is.
+// rewrite the index from git diff.
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
 // The code font: the terminal's (`font` in settings, JetBrains Mono when
 // unset), one size smaller than the terminal (`font_size`, 14 when unset);
@@ -87,7 +101,9 @@ const descKey = (d) => `${d.kind}|${d.number}|${d.text}`;
 // Numbers each diff line once and tokenizes it, so a frame only draws the rows on screen.
 // A line starting with "=" is an unchanged line outside the hunks (filled
 // in by fillGaps): a context row with `gap` set to its run's number and no hunk.
-// The new side (context, added, unchanged) and the removed lines each keep
+// `number` is the line's number on its own side (the old one for a removed
+// line), `old` its old-side number (none for an added line); the gutter shows
+// both, old then new. The new side (context, added, unchanged) and the removed lines each keep
 // their own tokenizer state, so a comment opened in one isn't carried into the other.
 function diffRows(lines, lang) {
   let old = 1, next = 1, state = null, oldState = null, hunk = -1, gap = -1, inGap = false;
@@ -96,10 +112,10 @@ function diffRows(lines, lang) {
     if (match) { old = +match[1]; next = +match[2]; oldState = null; hunk = i; inGap = false; return { kind: "@", text: line, hunk: i, spans: [{ text: line, cls: "" }] }; }
     const kind = line[0];
     let row;
-    if (kind === "=") { if (!inGap) { gap++; inGap = true; } old++; row = { kind: " ", number: next++, text: line.slice(1) || " ", gap }; }
-    else if (kind === "-") row = { kind, number: old++, text: line.slice(1) || " " };
+    if (kind === "=") { if (!inGap) { gap++; inGap = true; } row = { kind: " ", old: old++, number: next++, text: line.slice(1) || " ", gap }; }
+    else if (kind === "-") row = { kind, old, number: old++, text: line.slice(1) || " " };
     else if (kind === "+") row = { kind, number: next++, text: line.slice(1) || " " };
-    else if (kind === " ") { old++; row = { kind, number: next++, text: line.slice(1) || " " }; }
+    else if (kind === " ") row = { kind, old: old++, number: next++, text: line.slice(1) || " " };
     else row = { kind: "", text: line };
     if (kind !== "=") inGap = false;
     row.hunk = kind === "=" ? -1 : hunk;
@@ -109,6 +125,22 @@ function diffRows(lines, lang) {
     if (removed) oldState = t.state; else if (row.kind) state = t.state;
     return row;
   });
+}
+
+// The rows side by side, for the split view: { l, r } row indexes (null: nothing on that
+// side). A run of removed lines and the run of added lines after it pair up line by line,
+// as GitHub's split diff does; other rows (unchanged, filled-in, headers) are on both sides.
+function pairRows(rows) {
+  const out = [];
+  for (let i = 0; i < rows.length;) {
+    if (rows[i].kind === "-" || rows[i].kind === "+") {
+      const gone = [], added = [];
+      while (i < rows.length && rows[i].kind === "-") gone.push(i++);
+      while (i < rows.length && rows[i].kind === "+") added.push(i++);
+      for (let k = 0; k < Math.max(gone.length, added.length); k++) out.push({ l: gone[k] ?? null, r: added[k] ?? null });
+    } else { out.push({ l: i, r: i }); i++; }
+  }
+  return out;
 }
 
 // The diff's lines with the file's unchanged lines around and between the
@@ -161,34 +193,27 @@ export default class Changes extends View {
   init(_props, cx) {
     // Opened as the send dialog (ask.js): this copy is the dialog, nothing else.
     if (props()?.dialog) { this.dialog = Object.create(Dialog.prototype); this.dialog.init(_props, cx); return; }
-    // Opened with mod.open as a dialog: no commit bar, closes itself once something is sent.
+    // Opened with mod.open as a dialog: closes itself once something is sent.
     this.overlay = props()?.overlay ?? null;
-    this.files = []; this.docs = new Map(); this.viewed = {}; this.expanded = new Set(); this.folded = new Set(); this.openDirs = new Set(); this.headAt = new Map(); this.items = []; this.sizes = []; this.diffWidth = 0; this.gutter = 30; this.message = "";
-    this.comments = []; this.composer = null; this.handle = cx.focus_handle(); this.scroll = VirtualListScrollHandle.new();
+    this.files = []; this.docs = new Map(); this.viewed = {}; this.expanded = new Set(); this.folded = new Set(); this.openDirs = new Set(); this.headAt = new Map(); this.items = []; this.sizes = []; this.diffWidth = 0; this.gutter = 30;
+    this.comments = []; this.composer = null; this.drag = null; this.closedComments = new Set(); this.fullFiles = new Set(); this.handle = cx.focus_handle(); this.scroll = VirtualListScrollHandle.new();
     this.fontSize = codeSize(); this.row = rowOf(this.fontSize); this.unfolded = new Set(); this.collapsed = new Set();
     this.scope = "work"; this.sha = null; this.scopeInfo = null; this.choosingScope = false; this.range = ["HEAD"]; this.log = null;
-    this.input = InputState.new({ placeholder: "Commit message" });
-    this.input.on("change", (_e, cx) => {
-      const hadMessage = Boolean(this.message.trim());
-      this.message = this.input.value();
-      if (hadMessage !== Boolean(this.message.trim())) cx.notify();
-    });
-    this.input.on("submit", (_e, cx) => this.commit(cx));
-    this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
-    this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     this.note = TextareaState.new({ placeholder: "Leave a comment on these lines…", rows: 4 });
     this.note.set_auto_grow(4, 14);
-    // Enter adds; shift-enter is the textarea's own newline, so its submit is ignored.
-    this.note.on("submit", (e, cx) => { if (!e?.shift) this.addComment(cx); });
-    this.note.on("change", (_e, cx) => { this.noteText = this.note.value(); if (this.composer?.editing) this.rebuild(); cx.notify(); });
+    // Enter is the textarea's own newline; cmd/ctrl-enter (a `secondary` submit) saves. Esc cancels (on_key_down).
+    this.note.on("submit", (e, cx) => { if (e?.secondary) { dropEnterNewline(this.note); this.noteText = this.note.value(); this.addComment(cx); } });
+    this.note.on("change", (_e, cx) => { this.noteText = this.note.value(); cx.notify(); });
     this.noteText = "";
     this.refresh(cx);
     cx.timer.every(10000, (cx) => this.refresh(cx));
     // Losing the keyboard to another pane draws nothing by itself: redraw when the focus ring changes.
-    cx.timer.every(300, (cx) => {
-      // The file at the top of the scrolled list (for the Viewed bar and the tree's highlight).
+    cx.timer.every(100, (cx) => {
+      // The file at the top of the scrolled list (for the tree's highlight and
+      // reviewer.ask), and the sticky header, which follows the scroll: a
+      // wheel redraws at once, a scrollbar drag is caught here.
       const top = this.topFile();
-      if (this.handle.is_focused() !== this.ring || top !== this.topShown) { this.topShown = top; cx.notify(); }
+      if (this.handle.is_focused() !== this.ring || top !== this.topShown || this.scrollY() !== this.drawnY) { this.topShown = top; cx.notify(); }
     });
     cx.spawn(async (cx) => {
       for (;;) {
@@ -199,6 +224,7 @@ export default class Changes extends View {
         else if (c === "scope") this.cycleScope(cx);
         else if (c === "full") this.toggleFull(cx);
         else if (c === "wrap") this.toggleWrap(cx);
+        else if (c === "split") this.setSplit(!this.splitOn(), cx);
         else if (c === "side") { setShared(SIDE, this.side() === "left" ? "right" : "left"); }
         else if (c === "tab") this.toggleTab();
         // pane.go (cmd-alt-arrows) gave this panel the keyboard.
@@ -222,14 +248,14 @@ export default class Changes extends View {
   }
 
   refresh(cx) {
-    if (this.loading || this.busy) return;
+    if (this.loading) return;
     const { cwd, on } = this.location(), context = this.key(), request = shared(OPEN);
     // The request this refresh answers; render never starts another refresh
     // for the same id, so a repo whose git keeps failing is read once, not in a loop.
     this.tried = request?.id ?? this.tried;
     if (context !== this.context) {
       this.context = context; this.root = null; this.log = null; this.files = []; this.open = null; this.comments = []; this.composer = null;
-      this.clearDocs(); this.message = ""; this.input.set_value(""); this.error = null; this.note_ = null; this.watched = null; this.limited = false;
+      this.clearDocs(); this.error = null; this.note_ = null; this.watched = null; this.limited = false;
     }
     if (!cwd) return;
     this.loading = true;
@@ -494,12 +520,15 @@ export default class Changes extends View {
     const subject = last ? await out(["log", "-1", "--format=%s"]) : null;
     let commit = null;
     if (sha) {
-      const found = await out(["log", "-1", "--format=%H%x1f%h%x1f%s", `${sha}^{commit}`, "--"]);
-      if (found) {
-        const [full, short, title] = found.split("\x1f");
+      // One commit, or a run of them as "oldest..newest" (checked in the picker): diffed from the oldest's parent to the newest.
+      const [first, lastSha] = sha.includes("..") ? sha.split("..") : [sha, sha];
+      const one = async (ref) => { const f = await out(["log", "-1", "--format=%H%x1f%h%x1f%s", `${ref}^{commit}`, "--"]); return f ? f.split("\x1f") : null; };
+      const a = await one(first), b = first === lastSha ? a : await one(lastSha);
+      if (a && b) {
         // A root commit is diffed against the empty tree.
-        const parent = (await out(["rev-parse", "--verify", "-q", `${full}~1`])) ?? (await out(["hash-object", "-t", "tree", "/dev/null"]));
-        if (parent) commit = { sha: full, short, subject: title, parent };
+        const parent = (await out(["rev-parse", "--verify", "-q", `${a[0]}~1`])) ?? (await out(["hash-object", "-t", "tree", "/dev/null"]));
+        const count = a[0] === b[0] ? 1 : Number(await out(["rev-list", "--count", "--first-parent", `${a[0]}~1..${b[0]}`]) ?? 0) || 2;
+        if (parent) commit = a[0] === b[0] ? { sha: b[0], short: b[1], subject: b[2], parent, count: 1 } : { sha: b[0], first: a[0], short: `${a[1]}..${b[1]}`, subject: null, parent, count };
       }
     }
     return { branch, base, baseRef, merge, last, subject, commit };
@@ -508,23 +537,46 @@ export default class Changes extends View {
   // The scope's name for the header and the submit message.
   scopeLabel(scope = this.scope) {
     const i = this.scopeInfo ?? {};
-    return scope === "branch" ? `vs ${i.baseRef ?? i.base}` : scope === "last" ? "Last commit" : scope === "commit" ? `Commit ${i.commit?.short ?? ""}` : "Uncommitted";
+    return scope === "branch" ? `vs ${i.baseRef ?? i.base}` : scope === "last" ? "Last commit" : scope === "commit" ? (i.commit?.count > 1 ? `${i.commit.count} commits` : `Commit ${i.commit?.short ?? ""}`) : "Uncommitted";
   }
   scopeWords() {
     const i = this.scopeInfo ?? {};
     return this.scope === "branch" ? `all changes on branch ${i.branch} since it left ${i.baseRef ?? i.base} (merge base ${(i.merge ?? "").slice(0, 7)}), committed or not`
       : this.scope === "last" ? `the last commit (${i.last}${i.subject ? `, "${i.subject}"` : ""}) plus the uncommitted changes`
+      : this.scope === "commit" && i.commit?.count > 1 ? `commits ${i.commit.short} (${i.commit.count} commits) together, against the parent of the first`
       : this.scope === "commit" ? `commit ${i.commit?.short}${i.commit?.subject ? ` ("${i.commit.subject}")` : ""} on its own, against its parent`
       : "uncommitted changes";
   }
-  // `sha`: the commit, for the "commit" scope.
-  setScope(scope, cx, sha = null) {
+  // `sha`: the commit, or "oldest..newest" for a run of them, for the "commit" scope.
+  // `keepOpen`: leave the picker open (a commit's checkbox was ticked).
+  setScope(scope, cx, sha = null, keepOpen = false) {
     const id = this.scopeId(scope, sha);
-    if (!this.root || id === this.scopeId()) { this.choosingScope = false; cx.notify(); return; }
+    if (!this.root || id === this.scopeId()) { if (!keepOpen) this.choosingScope = false; cx.notify(); return; }
     this.remember(SCOPE, id);
-    this.scope = scope; this.sha = sha; this.choosingScope = false; this.composer = null; this.clearDocs();
+    this.scope = scope; this.sha = sha; this.choosingScope = keepOpen; this.composer = null; this.clearDocs();
     this.comments = this.loadDrafts(id); this.loadViewed(); this.rebuild();
     this.refresh(cx); cx.notify();
+  }
+  // The picker's commits checked now: the shown run's indexes in the log (0 the newest), or null.
+  checkedRun() {
+    if (this.scope !== "commit" || !this.sha || !this.log) return null;
+    const [first, last] = this.sha.includes("..") ? this.sha.split("..") : [this.sha, this.sha];
+    const at = (s) => this.log.findIndex((c) => c.sha === s || c.sha.startsWith(s));
+    const lo = at(last), hi = at(first);
+    return lo < 0 || hi < 0 ? null : [Math.min(lo, hi), Math.max(lo, hi)];
+  }
+  // A commit's checkbox: checking one outside the run widens the run to reach it (the commits
+  // between are checked too, as in a pull request's commit range); unchecking an end shrinks it,
+  // unchecking one inside keeps the newer part, and unchecking the only one goes back to the default scope.
+  toggleCommit(k, cx) {
+    const run = this.checkedRun();
+    let lo, hi;
+    if (!run) { lo = hi = k; }
+    else if (k < run[0] || k > run[1]) { lo = Math.min(run[0], k); hi = Math.max(run[1], k); }
+    else if (run[0] === run[1]) { this.setScope(this.scopeInfo?.merge ? "branch" : "work", cx, null, true); return; }
+    else if (k === run[0]) { lo = k + 1; hi = run[1]; }
+    else { lo = run[0]; hi = k - 1; }
+    this.setScope("commit", cx, lo === hi ? this.log[lo].sha : `${this.log[hi].sha}..${this.log[lo].sha}`, true);
   }
   // From a picked commit, the next scope is Uncommitted.
   cycleScope(cx) {
@@ -613,7 +665,7 @@ export default class Changes extends View {
     const prev = this.docs.get(path), rows = diffRows(lines, languageOf(path)), gaps = [], index = new Map();
     rows.forEach((r, i) => { if (r.gap !== undefined) (gaps[r.gap] ??= []).push(i); });
     rows.forEach((r, i) => { const k = descKey(desc(r)); if (!index.has(k)) index.set(k, i); });
-    this.docs.set(path, { lines, rows, gaps, index, raw, fp: raw, unfolded: prev?.unfolded ?? new Set() });
+    this.docs.set(path, { lines, rows, gaps, index, raw, fp: raw, unfolded: prev?.unfolded ?? new Map() });
     if (this.viewed[path] === "?") { this.viewed[path] = raw; this.saveViewed(); }
     else if (this.viewed[path] && this.viewed[path] !== raw) { delete this.viewed[path]; this.saveViewed(); }
     this.measure();
@@ -649,9 +701,42 @@ export default class Changes extends View {
   // The changed files in the order they are listed, which is the order they scroll in.
   ordered() { return this.treeRows(true).filter((r) => !r.dir).map((r) => r.f); }
   // The file whose header or lines are at the top of the scrolled list, else null.
+  // How far the diff is scrolled down, in layout px.
+  scrollY() { try { return Math.abs(this.scroll.offset().y); } catch { return 0; } }
+  // The sticky header: the file whose own header has scrolled off the top,
+  // pinned there until the gap before the next file pushes it up (`top` <= 0).
+  sticky() {
+    const y = this.scrollY();
+    let at = -1, top = 0;
+    for (let i = 0, acc = 0; i < this.items.length && acc <= y; acc += this.sizes[i], i++) if (this.items[i].kind === "head") { at = i; top = acc; }
+    if (at < 0 || top >= y) return null;
+    let end = top;
+    for (let i = at; i < this.items.length && this.items[i].kind !== "gap"; i++) end += this.sizes[i];
+    const shift = Math.min(0, end - y - HEAD_H);
+    return shift <= -HEAD_H ? null : { it: this.items[at], top: shift };
+  }
+  // A press on a file header: its eye (`pressX` across it) marks the file
+  // reviewed, the button after the path copies the path, anywhere else folds
+  // or opens it. `pinned`: the sticky copy,
+  // after which the file's own header is brought to the top.
+  headPress(path, x, pinned, cx) {
+    // The copy button sits 8px after the path, whose width the code font gives from its length
+    // (0.6 em a character, measured on the header; a few px of slack either side).
+    const end = HEAD_PATH_X + path.length * 12 * 0.6 + 8;
+    if (x != null && x >= end - 5 && x <= end + COPY_SIZE + 5) { this.copyPath(path, cx); return; }
+    if (x != null && x >= HEAD_BOX[0] && x <= HEAD_BOX[1]) this.toggleViewed(path, cx); else this.toggleFold(path, cx);
+    if (pinned) this.scrollToFile(path);
+  }
+  // Copy a file's path (relative to the repo, as its header shows it) to the clipboard.
+  copyPath(path, cx) {
+    try { cx.write_to_clipboard(path); } catch (e) { this.note_ = `Copy failed: ${e}`; cx.notify(); return; }
+    const token = this.copiedPath = path;
+    cx.timer.after(1500, (cx) => { if (this.copiedPath === token) { this.copiedPath = null; cx.notify(); } });
+    cx.notify();
+  }
   topFile() {
     try {
-      const y = this.scroll.offset().y; let acc = 0;
+      const y = this.scrollY(); let acc = 0;
       for (let i = 0; i < this.items.length; i++) { acc += this.sizes[i]; if (acc > y) return this.items[i].path ?? null; }
     } catch {}
     return this.items.length ? this.items[this.items.length - 1].path ?? null : null;
@@ -660,54 +745,108 @@ export default class Changes extends View {
   scrollToFile(path) { const i = this.headAt.get(path); if (i !== undefined) this.scroll.scroll_to_item(i, "top"); }
   side() { const v = shared(SIDE) ?? props()?.tree_side; return v === "right" ? "right" : "left"; }
 
-  // Sizes that depend on the font: the gutter (wide enough for the largest
-  // line number), the diff's width, and the rows.
+  // Sizes that depend on the font: a number column (wide enough for the
+  // largest line number; the gutter is two of them, old and new, and the sign
+  // column), the diff's width, and the rows.
   measure() {
     const ch = charOf(this.fontSize);
     let top = 0, widest = 0;
-    for (const d of this.docs.values()) { for (const r of d.rows) if ((r.number ?? 0) > top) top = r.number; for (const l of d.lines) if (l.length > widest) widest = l.length; }
+    for (const d of this.docs.values()) { for (const r of d.rows) top = Math.max(top, r.number ?? 0, r.old ?? 0); for (const l of d.lines) if (l.length > widest) widest = l.length; }
     this.gutter = Math.max(30, Math.ceil(String(top).length * ch + 10));
-    this.diffWidth = this.wrapOn() ? 0 : Math.max(300, Math.ceil(widest * ch) + this.gutter + 36);
+    this.diffWidth = this.wrapOn() ? 0 : this.splitOn() ? Math.max(600, 2 * (Math.ceil(widest * ch) + this.gutter + 16 + 20)) : Math.max(300, Math.ceil(widest * ch) + this.gutterWidth() + 20);
     this.rebuild();
   }
 
   // Where a row descriptor is in the current diff, or -1.
   at(doc, d) { return d && doc ? (doc.index.get(descKey(d)) ?? -1) : -1; }
 
-  // Whether a fold shows its lines: "Full file", opened by a click, too short
-  // to fold, or holding lines that a comment or the comment box is on.
-  shown(d, g, keep) {
-    return this.full() || d.unfolded.has(g) || (d.gaps[g]?.length ?? 0) <= SHORT_GAP || keep.has(g);
+  // How much of a fold shows: `top` lines from its start, `bottom` from its
+  // end, `hidden` between them. All of it with "Full file", when what is left
+  // is too short to fold, or when a comment or the comment box is on its lines.
+  reveal(d, g, keep, whole) {
+    const n = d.gaps[g]?.length ?? 0, o = d.unfolded.get(g) ?? { top: 0, bottom: 0 };
+    if (whole || keep.has(g) || n - o.top - o.bottom <= SHORT_GAP) return { top: n, bottom: 0, hidden: 0 };
+    return { top: o.top, bottom: o.bottom, hidden: n - o.top - o.bottom };
   }
-  full() { return shared(FULL) === true; }
+  // "Full file" is per file (`fullFiles`, for the session): the header's button works on the file
+  // that fills most of the view, so it opens what is being read, not every file at once.
+  full(path) { return this.fullFiles.has(path); }
+  // The file taking up the most of the visible diff (header and rows both count), else the open one.
+  mainFile() {
+    const y = this.scrollY(); let view = 0;
+    try { view = this.scroll.viewport_size().height; } catch {}
+    const end = y + (view || 600), n = this.items.length, bottom = n ? this.tops[n - 1] + this.sizes[n - 1] : 0;
+    let best = null, most = -1, cur = null, start = 0;
+    const close = (stop) => { if (!cur) return; const seen = Math.min(stop, end) - Math.max(start, y); if (seen > most) { most = seen; best = cur; } };
+    for (let i = 0; i < n; i++) if (this.items[i].kind === "head") { close(this.tops[i]); cur = this.items[i].path; start = this.tops[i]; }
+    close(bottom);
+    return best ?? this.open;
+  }
   // Wrapping long diff lines is on unless turned off (shared, so every copy follows).
   wrapOn() { return shared(WRAP) !== false; }
   toggleWrap(cx) { setShared(WRAP, !this.wrapOn()); this.rebuild(); cx.notify(); }
+  // Split view: old lines on the left, new on the right (shared, so every copy follows; off: unified).
+  splitOn() { return shared(SPLIT) === true; }
+  setSplit(on, cx) { if (on === this.splitOn()) return; setShared(SPLIT, on); this.measure(); cx.notify(); }
+  // Characters on a wrapped line of one side in the split view: half the diff, less its gutter and sign.
+  halfCols() { return Math.max(12, Math.floor(((this.layoutWidth() - (this.wideList() ? LIST_WIDTH : 0)) / 2 - this.gutter - 16 - 12) / charOf(this.fontSize))); }
   // The width in layout pixels: the size event reports screen pixels, which zoom scales.
   layoutWidth() { return (this.size?.width ?? 368) / (Number(settings().zoom) || 1); }
   // Characters that fit on a wrapped line, after the gutter, the sign column and the margins.
-  cols() { return Math.max(20, Math.floor((this.layoutWidth() - this.gutter - 16 - 24) / charOf(this.fontSize))); }
+  cols() { return Math.max(20, Math.floor((this.layoutWidth() - this.gutterWidth() - 24) / charOf(this.fontSize))); }
+  // The old and new number columns and the sign column.
+  gutterWidth() { return this.gutter * 2 + 16; }
   // How many visual lines a row takes: one unless wrapping is on and it is a code row too long for `cols`.
   rowLines(r, cols) { return this.wrapOn() && r.kind && r.kind !== "@" ? Math.max(1, Math.ceil(r.len / cols)) : 1; }
-  toggleFull(cx) { setShared(FULL, !this.full()); for (const d of this.docs.values()) d.unfolded = new Set(); this.rebuild(); cx.notify(); }
-  unfold(path, g, cx) { this.docs.get(path)?.unfolded.add(g); this.rebuild(); cx.notify(); }
+  // Full file on the file most in view. What was at the top of the view stays there: the first
+  // code row on screen (a fold row there goes away) is brought back to the top after the rebuild.
+  toggleFull(cx) {
+    const path = this.mainFile(), d = this.docs.get(path);
+    if (!path || !d) return;
+    let anchor = null;
+    for (let i = Math.max(0, this.indexAt(this.scrollY())); i < this.items.length; i++) if (this.items[i].kind === "row" || this.items[i].kind === "head") { anchor = this.items[i].key; break; }
+    if (this.fullFiles.has(path)) this.fullFiles.delete(path); else this.fullFiles.add(path);
+    d.unfolded = new Map();
+    this.rebuild();
+    const at = anchor ? this.items.findIndex((it) => it.key === anchor) : -1;
+    if (at >= 0) this.scroll.scroll_to_item(at, "top");
+    cx.notify();
+  }
+  // An arrow on a fold: "down" shows the next STEP lines under the code above
+  // it, "up" the STEP lines over the code below it, "all" the rest.
+  unfold(path, g, dir, cx) {
+    const d = this.docs.get(path);
+    if (!d) return;
+    const o = { ...(d.unfolded.get(g) ?? { top: 0, bottom: 0 }) };
+    if (dir === "down") o.top += STEP; else if (dir === "up") o.bottom += STEP; else o.top = d.gaps[g]?.length ?? 0;
+    d.unfolded.set(g, o); this.rebuild(); cx.notify();
+  }
 
   // The list's items: diff rows, with each comment under its last line;
-  // comments on the whole file come first. The comment being edited stays
-  // in place as a live preview of what is typed in the box. A closed fold
-  // is one "N unchanged lines" item in place of its rows.
+  // comments on the whole file come first. The open comment box has a
+  // place under its lines (the comment being edited gives up its own). The
+  // hidden middle of a fold is one row in place of its rows.
   rebuild() {
-    this.builtFull = this.full(); this.builtWrap = this.wrapOn(); this.builtCols = this.cols();
+    this.builtWrap = this.wrapOn(); this.builtCols = this.cols(); this.builtSplit = this.splitOn(); this.builtHalf = this.halfCols();
     const target = this.target(), editing = this.composer?.editing ?? null, items = [];
     this.headAt = new Map();
-    const mk = (c, path) => { const live = c.id === editing, text = live ? this.noteText : c.text; return { key: `c:${c.id}`, kind: "comment", id: c.id, path, live, text, height: this.commentHeight(text) }; };
+    const mk = (c, path) => { const closed = this.closedComments.has(c.id); return { key: `c:${c.id}`, kind: "comment", id: c.id, path, text: c.text, closed, height: this.commentHeight(c.text, closed) }; };
+    // The comment box sits in the list as a gap of its height (`boxH`, measured
+    // once drawn) where the comment goes; the box itself is drawn over that gap
+    // (a row can't hold a textarea). The comment being edited gives up its place to it.
+    const ed = this.composer, editor = (path) => { this.editorAt = items.length; items.push({ key: `e:${path}`, kind: "editor", path, height: this.boxH ?? 160 }); };
+    this.editorAt = -1;
     for (const f of this.ordered()) {
       const path = f.path, d = this.docs.get(path), collapsed = this.collapsedFile(path);
+      // A gap closes the file above (a line under its last row) and sets the next one apart.
+      if (items.length) items.push({ key: `s:${path}`, kind: "gap", path, height: FILE_GAP });
       this.headAt.set(path, items.length);
       items.push({ key: `h:${path}`, kind: "head", path, f, collapsed, viewed: this.isViewed(path), height: HEAD_H });
       if (collapsed) continue;
       const mine = this.comments.filter((c) => c.path === path);
-      for (const c of mine) if (c.whole) items.push({ ...mk(c, path), whole: true, from: -1, to: -1 });
+      for (const c of mine) if (c.whole && c.id !== editing) items.push({ ...mk(c, path), whole: true, from: -1, to: -1 });
+      // A whole-file comment (or one whose lines are gone) is written at the top of its file.
+      if (ed?.path === path && (ed.whole || !target)) editor(path);
       if (!d) { items.push({ key: `l:${path}`, kind: "note", path, text: "Loading diff…", height: this.row }); continue; }
       // Folds a comment or the comment box reaches into stay open.
       const keep = new Set(), reach = (from, to) => { for (let j = Math.max(0, from); j <= to; j++) { const g = d.rows[j]?.gap; if (g !== undefined) keep.add(g); } };
@@ -715,26 +854,62 @@ export default class Changes extends View {
       if (target?.path === path) reach(target.from, target.to);
       const under = new Map();
       for (const c of mine) {
-        if (c.whole) continue;
+        if (c.whole || c.id === editing) continue;
         const from = this.at(d, c.from), to = this.at(d, c.to);
         if (from < 0 || to < 0 || to < from) continue;
         (under.get(to) ?? under.set(to, []).get(to)).push({ ...mk(c, path), from, to });
       }
-      d.rows.forEach((r, i) => {
-        if (r.gap === undefined || this.shown(d, r.gap, keep)) { items.push({ key: `r:${i}:${path}`, kind: "row", path, i, height: this.row * this.rowLines(r, this.builtCols) }); for (const c of under.get(i) ?? []) items.push(c); }
-        else if (d.gaps[r.gap][0] === i) items.push({ key: `f:${r.gap}:${path}`, kind: "fold", path, gap: r.gap, count: d.gaps[r.gap].length, height: this.row });
+      const whole = this.full(path), seen = d.gaps.map((_run, g) => this.reveal(d, g, keep, whole));
+      // Unified: one item a row. Split: one item a pair (see pairRows), its height the taller side's.
+      const split = this.builtSplit, seq = split ? pairRows(d.rows) : d.rows.map((_r, i) => ({ l: i, r: i }));
+      seq.forEach((e) => {
+        const i = e.l ?? e.r, r = d.rows[i];
+        if (r.gap !== undefined) {
+          const run = d.gaps[r.gap], v = seen[r.gap], at = i - run[0];
+          if (at === v.top && v.hidden) {
+            // One row per fold, its buttons in the gutter: ↕ alone when one
+            // step shows the rest, else ↑ and ↓ (only ↑ at the file's start,
+            // only ↓ at its end). The hunk after it lends its @@ context.
+            const last = run[run.length - 1], next = d.rows[last + 1];
+            const buttons = v.hidden <= STEP ? ["all"] : [...(last < d.rows.length - 1 ? ["up"] : []), ...(run[0] > 0 ? ["down"] : [])];
+            const context = next?.kind === "@" ? next.text.replace(/^@@[^@]*@@\s*/, "") : "";
+            items.push({ key: `z:${r.gap}:${path}`, kind: "fold", path, gap: r.gap, hidden: v.hidden, buttons, context, hunk: next?.kind === "@" ? last + 1 : -1, height: this.row + 8 });
+          }
+          if (at >= v.top && at < v.top + v.hidden) return;
+        }
+        // With the file filled in, a fold row stands where a hunk's @@ header
+        // was, and with the fold open the code runs on: the header is left out.
+        if (r.kind === "@" && d.gaps.length) return;
+        if (!split) items.push({ key: `r:${i}:${path}`, kind: "row", path, i, height: this.row * this.rowLines(r, this.builtCols) });
+        else {
+          const tall = (x) => x === null ? 1 : this.rowLines(d.rows[x], this.builtHalf);
+          items.push({ key: `r:${e.l}|${e.r}:${path}`, kind: "row", path, i: e.r ?? e.l, l: e.l, r: e.r, split: true, height: this.row * Math.max(tall(e.l), tall(e.r)) });
+        }
+        for (const x of e.l === e.r ? [i] : [e.l, e.r]) { if (x === null) continue; for (const c of under.get(x) ?? []) items.push(c); }
+        if (target?.path === path && (target.to === e.l || target.to === e.r)) editor(path);
       });
     }
     this.items = items; this.sizes = items.map((it) => it.height);
+    this.tops = []; let acc = 0;
+    for (const h of this.sizes) { this.tops.push(acc); acc += h; }
   }
 
-  commentHeight(text) {
-    const cpl = Math.max(24, Math.floor((this.layoutWidth() - 90) / charOf(this.fontSize)));
+  // A comment is a card inset under the code: 14px in from each side, 6px
+  // above and below. Its text has a set line height, so the card's height is
+  // worked out, not measured.
+  commentInset() { return 14; }
+  commentLine() { return Math.round(this.fontSize * 1.5); }
+  // Card: 1px border, the header strip, and when open a 1px line and the text with 8px above and 10px below.
+  commentHeight(text, closed) {
+    if (closed) return 12 + 2 + CARD_HEAD;
+    const cpl = Math.max(20, Math.floor((this.layoutWidth() - this.commentInset() - 14 - 2 - 24) / charOf(this.fontSize)));
     const lines = text.split("\n").reduce((n, l) => n + Math.max(1, Math.ceil(l.length / cpl)), 0);
-    return 44 + lines * Math.round(this.fontSize * 1.45);
+    return 12 + 2 + CARD_HEAD + 1 + 18 + lines * this.commentLine();
   }
   // The composer's target rows in the current diff, or null (also for a whole-file comment).
   target() {
+    // While lines are being dragged over, they are the target.
+    if (this.drag) return { path: this.drag.path, from: Math.min(this.drag.a, this.drag.b), to: Math.max(this.drag.a, this.drag.b) };
     const c = this.composer;
     if (!c || c.whole) return null;
     const d = this.docs.get(c.path);
@@ -743,26 +918,87 @@ export default class Changes extends View {
     return from < 0 || to < 0 ? null : { path: c.path, from: Math.min(from, to), to: Math.max(from, to) };
   }
 
-  // Click on a diff row (row `i` of file `path`): open the comment box there, or widen it to a range.
-  clickRow(path, i, cx) {
-    const d = this.docs.get(path), row = d?.rows[i];
-    if (!row || row.kind === "") return;
-    let from = i, to = i;
-    if (row.kind === "@") {
-      const members = d.rows.map((r, j) => j).filter((j) => j !== i && d.rows[j].hunk === i && d.rows[j].kind !== "");
-      if (!members.length) return;
-      from = members[0]; to = members[members.length - 1];
+  // The diff row a press at `x` (layout px across a diff `w` wide) is on: in the split view the
+  // side under the pointer (left: the old line, right: the new; the other when that side is blank).
+  sideRow(it, x, w) {
+    if (!it.split) return it.i;
+    return x != null && w && x < w / 2 ? (it.l ?? it.r) : (it.r ?? it.l);
+  }
+  // The list item at a height down the whole list (layout px), or null.
+  itemAt(y) { const i = this.indexAt(y); return i < 0 ? null : this.items[i]; }
+  indexAt(y) {
+    let lo = 0, hi = this.items.length - 1;
+    if (hi < 0 || y < 0) return -1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (this.tops[mid] <= y) lo = mid; else hi = mid - 1; }
+    return y < this.tops[lo] + this.sizes[lo] ? lo : -1;
+  }
+  // Which button of a comment card's header a press at (x, y within the item) is on, in a diff `w` wide:
+  // "toggle" at the left, "trash" and "edit" at the right, else null. The buttons are drawn by the card
+  // (item) at these places; a row can hold no handlers, so the place is what tells them apart.
+  cardButton(x, y, w) {
+    if (x == null || y == null || y < 6 || y > 6 + 1 + CARD_HEAD) return null;
+    const left = this.commentInset(), right = w - this.commentInset() - 1 - 10;
+    if (x >= left - 4 && x <= left + CARD_TOGGLE) return "toggle";
+    if (w && x >= right - 26 && x <= right + 4) return "trash";
+    if (w && x >= right - 26 - 4 - 26 && x < right - 26) return "edit";
+    return null;
+  }
+  // Picking lines to comment on: press on a line and release to comment on
+  // it, or drag across lines and release to comment on them all (a hunk
+  // header picks its hunk). A row can't hold handlers, so the diff's own
+  // mouse events find the row under the pointer from the scroll offset.
+  // The right button picks lines the same way, and its release asks the agent about them.
+  pressDiff(e, cx, button = "left") {
+    const z = Number(settings().zoom) || 1;
+    if (button === "left") this.pressX = e.local_position ? e.local_position.x / z : null;
+    this.drag = null; this.pressCard = null;
+    if (!e.local_position) return;
+    const y = e.local_position.y / z + this.scrollY(), at = this.indexAt(y), it = at < 0 ? null : this.items[at];
+    // A right press on a fold asks about the hunk after it, at once.
+    if (button === "right" && it?.kind === "fold") { if (it.hunk >= 0) this.itemAsk(`r:${it.hunk}:${it.path}`, cx); return; }
+    // A comment card: note which header button the press is on; the trash starts a hold.
+    if (button === "left" && it?.kind === "comment") {
+      this.pressCard = this.cardButton(this.pressX, y - this.tops[at], e.bounds ? e.bounds.width / z : 0);
+      if (this.pressCard === "trash") { this.holding = { id: it.id, start: Date.now() }; this.tickHold(cx); cx.notify(); }
+      return;
     }
-    const t = this.target();
-    if (t && t.path === path && !this.composer.editing && !this.noteText.trim()) {
-      // A click inside the highlighted lines clears them; outside, it widens them.
-      if (from >= t.from && to <= t.to) { this.closeComposer(cx); return; }
-      from = Math.min(t.from, from); to = Math.max(t.to, to);
+    const d = it?.kind === "row" ? this.docs.get(it.path) : null, i = d ? this.sideRow(it, this.pressX, e.bounds ? e.bounds.width / z : 0) : -1, r = d?.rows[i];
+    if (!r || r.kind === "") return;
+    if (r.kind === "@") {
+      const members = d.rows.map((_r, j) => j).filter((j) => j !== i && d.rows[j].hunk === i && d.rows[j].kind !== "");
+      if (members.length) this.drag = { path: it.path, a: members[0], b: members[members.length - 1], hunk: true, button };
+    } else this.drag = { path: it.path, a: i, b: i, button };
+    cx.notify();
+  }
+  dragDiff(e, cx) {
+    if (this.holding && e.pressed_button !== "left") { this.releaseDiff(cx); return; }
+    if (!this.drag) return;
+    // Released outside the diff: the move after it ends the pick.
+    if (e.pressed_button !== this.drag.button) { this.releaseDiff(cx); return; }
+    if (this.drag.hunk) return;
+    const z = Number(settings().zoom) || 1, it = this.itemAt(e.local_position.y / z + this.scrollY());
+    const i = it?.kind === "row" ? this.sideRow(it, e.local_position.x / z, e.bounds ? e.bounds.width / z : 0) : -1;
+    if (it?.kind === "row" && it.path === this.drag.path && i !== this.drag.b && this.docs.get(it.path)?.rows[i]?.kind !== "") { this.drag.b = i; cx.notify(); }
+  }
+  releaseDiff(cx) {
+    // Let go of the trash before the hold ran out: nothing is deleted, and a short press says how.
+    if (this.holding) {
+      const h = this.holding; this.holding = null;
+      if (Date.now() - h.start < HOLD_MS / 2) { const token = this.holdHint = { id: h.id }; cx.timer.after(1600, (cx) => { if (this.holdHint === token) { this.holdHint = null; cx.notify(); } }); }
+      cx.notify();
+      return;
     }
-    // Editing a line comment keeps its identity when retargeted (in the same file); a whole-file comment stays what it is.
-    const editing = this.composer?.editing && !this.composer.whole && this.composer.path === path ? this.composer.editing : null;
-    this.open = path;
-    this.composer = { path, from: desc(d.rows[from]), to: desc(d.rows[to]), editing };
+    const g = this.drag;
+    if (!g) return;
+    this.drag = null;
+    const d = this.docs.get(g.path), from = Math.min(g.a, g.b), to = Math.max(g.a, g.b);
+    if (!d?.rows[from] || !d.rows[to]) { cx.notify(); return; }
+    // Picked with the right button: ask the agent about those lines.
+    if (g.button === "right") { const picked = []; for (let j = from; j <= to; j++) if (d.rows[j].kind) picked.push(j); this.askAbout(g.path, picked, cx); cx.notify(); return; }
+    // Text already typed in an open box moves with it to the new lines (an edited comment keeps its identity in the same file).
+    const editing = this.composer?.editing && !this.composer.whole && this.composer.path === g.path ? this.composer.editing : null;
+    this.open = g.path;
+    this.composer = { path: g.path, from: desc(d.rows[from]), to: desc(d.rows[to]), editing };
     this.openBox(cx);
   }
 
@@ -774,18 +1010,21 @@ export default class Changes extends View {
   openBox(cx, scrollTo = -1) {
     this.rebuild();
     this.note.focus();
-    if (scrollTo >= 0) this.scroll.scroll_to_item(scrollTo);
+    // The box opens under the clicked lines; one that would start below the view is brought into it.
+    let view = 0; try { view = this.scroll.viewport_size().height; } catch {}
+    if (scrollTo < 0 && this.editorAt >= 0 && view && this.tops[this.editorAt] + 40 > this.scrollY() + view) scrollTo = this.editorAt;
+    if (scrollTo >= 0) this.scroll.scroll_to_item(scrollTo, "center");
     cx.timer.after(300, () => this.note.focus());
     cx.notify();
   }
 
-  // Comment on a file as a whole (an image, a deleted file, anything without lines to click).
-  commentFile(path, cx) {
-    if (this.composer?.whole && this.composer.path === path && !this.composer.editing && !this.noteText.trim()) { this.closeComposer(cx); return; }
-    this.open = path; this.expanded.add(path); this.folded.delete(path);
-    this.composer = { path, whole: true, editing: null };
-    this.rebuild();
-    this.openBox(cx, (this.headAt.get(path) ?? -1) + 1);
+  // The tree's comment badge: scroll to the file's first comment (opening the file if it is folded).
+  firstComment(path, cx) {
+    this.open = path;
+    if (this.collapsedFile(path)) { this.expanded.add(path); this.folded.delete(path); this.rebuild(); }
+    const i = this.items.findIndex((it) => it.kind === "comment" && it.path === path);
+    if (i >= 0) this.scroll.scroll_to_item(i, "center");
+    cx.notify();
   }
 
   editComment(id, cx) {
@@ -816,31 +1055,32 @@ export default class Changes extends View {
     const comment = c.whole ? { id, path: c.path, whole: true, text } : { id, path: c.path, from: c.from, to: c.to, text };
     const t = this.target();
     const d = this.docs.get(c.path);
-    if (t && d) { comment.from = desc(d.rows[t.from]); comment.to = desc(d.rows[t.to]); comment.quote = this.quote(d.rows.slice(t.from, Math.min(t.to, t.from + 60) + 1)); }
-    else if (c.editing) { const old = this.comments.find((x) => x.id === c.editing); if (old?.quote) comment.quote = old.quote; }
+    if (t && d) { comment.from = desc(d.rows[t.from]); comment.to = desc(d.rows[t.to]); comment.lines = this.snippet(d.rows.slice(t.from, Math.min(t.to, t.from + 60) + 1)); }
+    else if (c.editing) { const old = this.comments.find((x) => x.id === c.editing); if (old?.lines) comment.lines = old.lines; }
     list.push(comment);
     this.setComments(list);
     this.closeComposer(cx);
   }
 
-  // The code of the target rows, without hunk headers, numbers or signs, onto the clipboard.
-  copyTarget(cx) {
-    const t = this.target();
-    if (!t) return;
-    try { cx.write_to_clipboard((this.docs.get(t.path)?.rows ?? []).slice(t.from, t.to + 1).filter((r) => r.kind && r.kind !== "@").map((r) => r.code).join("\n")); }
-    catch (e) { this.note_ = `Copy failed: ${e}`; cx.notify(); return; }
-    this.copied = true; cx.notify();
-    const token = this.copied = Date.now();
-    cx.timer.after(1500, (cx) => { if (this.copied === token) { this.copied = false; cx.notify(); } });
-  }
 
-  deleteComment(cx) {
-    const id = this.composer?.editing;
-    if (id) this.setComments(this.comments.filter((c) => c.id !== id));
-    this.closeComposer(cx);
+  // Holding the trash: redraw its fill every 40 ms, and delete the comment once HOLD_MS has passed.
+  tickHold(cx) {
+    cx.timer.after(40, (cx) => {
+      const h = this.holding;
+      if (!h) return;
+      if (Date.now() - h.start < HOLD_MS) { cx.notify(); this.tickHold(cx); return; }
+      this.holding = null;
+      if (this.composer?.editing === h.id) this.closeComposer(cx);
+      this.setComments(this.comments.filter((c) => c.id !== h.id), cx);
+    });
   }
 
   // The text the agent gets for a set of rows (indexes; null: every row of the open diff).
+  // The review's form of some diff rows (after herdr-reviewr): each line behind its
+  // sign (+, - or a space), no numbers (the location line has them), no @@ headers.
+  snippet(rows) {
+    return rows.filter((r) => r.kind && r.kind !== "@").map((r) => `${r.kind}${r.text}`).join("\n");
+  }
   quote(rows) {
     return rows.map((r) => r.kind === "@" ? r.text : `${r.number === undefined ? "" : String(r.number).padStart(5)} ${r.kind || " "} ${r.text}`).join("\n");
   }
@@ -878,24 +1118,26 @@ export default class Changes extends View {
   submit(cx) {
     if (!this.comments.length || !this.root) return;
     const list = [...this.comments].sort((a, b) => a.path.localeCompare(b.path) || (a.from?.number ?? -1) - (b.from?.number ?? -1));
+    // The message, after herdr-reviewr: where and what is reviewed, then one block per comment,
+    // blocks apart by a blank line. A block is its location ("path:3-7"; old numbers and
+    // "(removed)" when every line is a removed one), the lines with their signs, and the text.
+    // The text's blank lines are dropped, so a blank line only ever starts the next block.
+    const text = (t) => t.replace(/\r/g, "").split("\n").map((l) => l.trimEnd()).filter(Boolean).join("\n");
     const parts = list.map((c) => {
-      if (c.whole) return `### ${c.path}, whole file (${this.describe(c.path)})\n\nComment: ${c.text}`;
-      let body;
-      const d = this.docs.get(c.path);
-      if (d) {
-        const from = this.at(d, c.from), to = this.at(d, c.to);
-        body = from >= 0 && to >= from ? this.quote(d.rows.slice(from, to + 1)) : null;
-      }
-      const span = c.from.number === c.to.number ? `line ${c.from.number}` : `lines ${c.from.number}-${c.to.number}`;
-      // Lines gone from the diff: the ones captured when the comment was made.
-      if (body === undefined || body === null) body = c.quote ?? (c.from.text === c.to.text ? `${String(c.from.number).padStart(5)} ${c.from.kind} ${c.from.text}` : `${String(c.from.number).padStart(5)} ${c.from.kind} ${c.from.text}\n      …\n${String(c.to.number).padStart(5)} ${c.to.kind} ${c.to.text}`);
-      return `### ${c.path}, ${span}\n${body}\n\nComment: ${c.text}`;
+      if (c.whole) return `${c.path} (whole file, ${this.describe(c.path)})\n${text(c.text)}`;
+      const d = this.docs.get(c.path), from = d ? this.at(d, c.from) : -1, to = d ? this.at(d, c.to) : -1;
+      const rows = from >= 0 && to >= from ? d.rows.slice(from, to + 1).filter((r) => r.kind && r.kind !== "@") : null;
+      const lines = rows ? this.snippet(rows) : c.lines ?? `${c.from.kind || " "}${c.from.text}${c.to.text !== c.from.text ? `\n${c.to.kind || " "}${c.to.text}` : ""}`;
+      const removed = rows ? rows.every((r) => r.kind === "-") : c.from.kind === "-" && c.to.kind === "-";
+      const nums = rows ? rows.filter((r) => removed || r.kind !== "-").map((r) => r.number) : [c.from.number, c.to.number];
+      const a = Math.min(...nums), z = Math.max(...nums);
+      return `${c.path}:${a === z ? a : `${a}-${z}`}${removed ? " (removed)" : ""}\n${lines}\n${text(c.text)}`;
     });
-    const n = list.length, title = `Review · ${n} comment${n > 1 ? "s" : ""}`;
-    const context = `Code review of ${this.root}${this.on ? ` (on ${this.on})` : ""}: ${this.scopeWords()}. ${n} comment${n > 1 ? "s" : ""}. Line numbers are new-file numbers; "-" lines are removed.\n\n${parts.join("\n\n")}`;
+    const n = list.length, title = `${n} comment${n > 1 ? "s" : ""}`;
+    const context = `Worktree: ${this.root}${this.on ? ` (on ${this.on})` : ""}\nReviewing: ${this.scopeWords()}\n\n${parts.join("\n\n")}`;
     const pending = this.expect(this.draftKey());
     cx.spawn(async (cx) => {
-      try { const r = await ask({ title, context, sent: SENT, id: pending.id }); if (r === "sent") this.sentDone(pending, cx); else if (r === "none") this.pending = null; }
+      try { const r = await ask({ heading: "Submit review", title, context, sent: SENT, id: pending.id, optionalNote: true }); if (r === "sent") this.sentDone(pending, cx); else if (r === "none") this.pending = null; }
       catch (e) { this.note_ = `Submit failed: ${e}`; this.pending = null; }
       cx.notify();
     });
@@ -917,50 +1159,40 @@ export default class Changes extends View {
     if (this.overlay) closeOverlay(this.overlay);
   }
 
-  commit(cx) {
-    if (!this.message.trim() || !this.root || this.busy || this.loading || this.context !== this.key()) return;
-    const root = this.root, on = this.on, context = this.context, message = this.message.trim();
-    this.busy = true; this.note_ = null;
-    cx.spawn(async (cx) => {
-      try {
-        for (const args of [["add", "-A"], ["commit", "-m", message]]) {
-          const r = await exec("git", args, { cwd: root, on });
-          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
-        }
-        if (this.key() === context) { this.message = ""; this.input.set_value(""); }
-      } catch (e) { if (this.key() === context) this.note_ = `Commit failed: ${e}`; }
-      finally { this.busy = false; this.refresh(cx); cx.notify(); }
-    });
-    cx.notify();
-  }
-
   // The scope picker: a small select-looking box with the scope's name; a
   // Popover lists the scopes the repo offers, with a check on the current one.
   scopePicker(t) {
     const i = this.scopeInfo ?? {};
     const options = [
-      { scope: "work", label: "Uncommitted", detail: "working tree vs HEAD", ok: true },
-      { scope: "last", label: "Last commit", detail: i.last ? `${i.last}${i.subject ? ` · ${i.subject}` : ""}, plus uncommitted` : "HEAD has no parent", ok: Boolean(i.last) },
-      { scope: "branch", label: i.base ? `vs ${i.baseRef ?? i.base}` : "vs base branch", detail: i.merge ? `everything on ${i.branch} since it left ${i.baseRef ?? i.base}` : i.base ? `on ${i.base} itself` : "no main or master branch", ok: Boolean(i.merge) },
+      // One line each; "Last commit" names its hash. A second line only says why an option can't be picked.
+      { scope: "work", label: "Uncommitted", ok: true },
+      { scope: "last", label: "Last commit", hash: i.last, why: "HEAD has no parent", ok: Boolean(i.last) },
+      { scope: "branch", label: i.base ? `vs ${i.baseRef ?? i.base}` : "vs base branch", why: i.base ? `on ${i.base} itself` : "no main or master branch", ok: Boolean(i.merge) },
     ];
     const box = h_flex().id("scope-box").h(24).px(8).gap(6).items_center().rounded(6).border_1().border_color(this.choosingScope ? t.accent : t.border).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover))
       .tooltip("What is reviewed: the uncommitted changes, the last commit, the whole branch, or one commit").child(div().text_size(12).child(this.scopeLabel())).child(svg("mods/reviewer/chevron-down.svg").size(11).text_color(t.dim));
     const check = (on) => on ? svg("mods/reviewer/check.svg").size(12).text_color(t.accent) : div().w(12);
     // The recent commits, newest first: a click reviews that commit on its own.
-    const commits = (this.log ?? []).map((c) =>
+    // Each commit has a checkbox: tick several to review the run of them together (the picker stays
+    // open); a click on the rest of the row reviews that one commit alone.
+    const run = this.checkedRun(), ticked = (k) => Boolean(run) && k >= run[0] && k <= run[1];
+    const commits = (this.log ?? []).map((c, k) =>
       h_flex().id(`scope-commit-${c.sha}`).px(10).py(5).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.setScope("commit", cx, c.sha)).tooltip(`${c.short} · ${c.author} · ${c.when}\n${c.subject}`)
+        .child(div().id(`scope-tick-${c.sha}`).size(14).flex_none().flex().items_center().justify_center().rounded(3).border_1().border_color(ticked(k) ? t.accent : t.border).bg(ticked(k) ? t.accent + "33" : NONE).text_size(10).text_color(t.accent)
+          .hover((s) => s.border_color(t.accent)).on_click((_e, cx) => { cx.stop_propagation(); this.toggleCommit(k, cx); }).child(ticked(k) ? "✓" : ""))
         .child(div().flex_none().text_size(11).font_family(codeFont()).text_color(t.dim).child(c.short))
         .child(div().flex_1().min_w(0).text_size(12).truncate().child(c.subject))
-        .child(div().flex_none().text_size(10).text_color(t.muted).child(c.when))
-        .child(check(this.scope === "commit" && this.sha === c.sha)));
+        .child(div().flex_none().text_size(10).text_color(t.muted).child(c.when)));
     return Popover.new("scope").open(this.choosingScope).on_open_change((open, cx) => { this.choosingScope = open; if (open) this.loadLog(cx); cx.notify(); })
       .trigger(box)
       .content(v_flex().mt(4).min_w(300).max_w(420).p(6).gap(2).rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_md().children(options.map((o) =>
         h_flex().id(`scope-${o.scope}`).px(10).py(7).gap(10).items_center().rounded(6).when(o.ok, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.setScope(o.scope, cx))).when(!o.ok, (e) => e.opacity(0.5))
-          .child(v_flex().flex_1().min_w(0).gap(2).child(div().text_size(12).child(o.label)).child(div().text_size(11).text_color(t.dim).truncate().child(o.detail)))
+          .child(v_flex().flex_1().min_w(0).gap(2)
+            .child(h_flex().gap(8).items_baseline().child(div().text_size(12).child(o.label)).when(Boolean(o.hash), (e) => e.child(div().text_size(11).font_family(codeFont()).text_color(t.dim).child(o.hash))))
+            .when(!o.ok, (e) => e.child(div().text_size(11).text_color(t.dim).truncate().child(o.why))))
           .child(check(o.scope === this.scope))))
-        .child(div().mt(4).mx(4).border_t(1).border_color(t.border))
-        .child(div().px(10).pt(6).pb(2).text_size(11).text_color(t.dim).truncate().child(i.merge ? `One commit on ${i.branch}, on its own` : "One commit, on its own"))
+        // Then the commits, one to review on its own, under a divider.
+        .child(div().my(4).mx(4).border_t(1).border_color(t.border))
         .child(v_flex().id("scope-commits").max_h(280).overflow_y_scrollbar().gap(1)
           .when(this.log === null, (e) => e.child(div().px(10).py(5).text_size(11).text_color(t.dim).child("Loading commits…")))
           .when(this.log !== null && !commits.length, (e) => e.child(div().px(10).py(5).text_size(11).text_color(t.dim).child("No commits")))
@@ -1002,72 +1234,118 @@ export default class Changes extends View {
   }
 
   // A panel under 600px has no room for a column beside the diff.
-  narrow() { return this.layoutWidth() < 600; }
 
   // The comment box: title, the lines it is about, the textarea, Add / Cancel / Delete.
-  // `docked`: a strip under the diff (narrow panel) instead of a 300px card over its top-right.
-  box(t, target, docked) {
-    const c = this.composer, editing = Boolean(c.editing);
+  // The comment box, inline under the lines it is about, styled like a file
+  // header: a strip naming the file and lines, then the textarea and buttons
+  // under the code column. Drawn over its gap in the list (see rebuild).
+  box(t, target) {
+    const c = this.composer, editing = Boolean(c.editing), held = editing && this.holding?.id === c.editing ? Math.min(1, (Date.now() - this.holding.start) / HOLD_MS) : 0;
     const rows = this.docs.get(c.path)?.rows ?? [];
     const where = c.whole ? `whole file (${this.describe(c.path)})` : target ? (target.from === target.to ? `line ${rows[target.from].number ?? ""}` : `lines ${rows[target.from].number}–${rows[target.to].number}`) : "those lines are no longer in the diff";
-    const hint = [c.whole ? "Click a line to comment on lines instead." : editing ? "" : "Click a line to widen the range; click a highlighted line to clear it.", "Enter adds, shift-enter starts a new line, Esc cancels."].filter(Boolean).join("\n");
-    // Every press inside the box stops here: the box floats over the list, and a click that
+    const hint = [c.whole ? "Click a line to comment on lines instead." : "Drag across lines to comment on a range.", "Enter starts a new line, cmd-enter saves, Esc cancels."].join("\n");
+    // Every press inside the box stops here: the box is drawn over the list, and a click that
     // fell through to the row underneath would reopen the box the moment Add closed it.
     const stop = (action) => (e, cx) => { cx.stop_propagation(); action(e, cx); };
-    const button = (id, label, primary, action, tip) => div().id(id).h(26).px(10).flex().items_center().rounded(6).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground).text_size(11).font_medium().cursor_pointer().hover((s) => s.opacity(0.88)).on_click(stop(action)).tooltip(tip).child(label);
+    const button = (id, label, primary, action, tip) => div().id(id).h(26).px(10).flex().items_center().rounded(6).bg(primary ? t.solid : t.surface).border_1().border_color(primary ? t.solid : t.border).text_color(primary ? t.solid_foreground : t.foreground).text_size(11).font_medium().cursor_pointer().hover((s) => s.opacity(0.88)).on_click(stop(action)).tooltip(tip).child(label);
     const link = (id, label, color, action, tip) => div().id(id).h(26).px(7).flex().items_center().rounded(6).text_size(11).text_color(color).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(stop(action)).tooltip(tip).child(label);
-    return v_flex().id("comment-box").flex_none().gap(8).p(10).text_size(12).when(docked, (e) => e.bg(t.surface))
+    return div().id("comment-box").w_full().flex_none().pl(this.commentInset()).pr(14).py(6)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_mouse_up("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => cx.stop_propagation())
-      .when(!docked, (e) => e.absolute().top(12).right(this.wideList() && this.side() === "right" ? LIST_WIDTH + 28 : 14).w(300).rounded(10).border_1().border_color(t.border).bg(t.surface + "eb").shadow_lg())
-      .when(docked, (e) => e.w_full().border_t(1).border_color(t.border))
-      .child(h_flex().items_center().gap(6)
-        .child(div().font_semibold().child(editing ? "Edit comment" : "Comment"))
-        // The how-to lives on this "?": a tooltip on hover, and a click shows it in the box.
-        .child(div().id("comment-help").size(16).flex().items_center().justify_center().rounded(8).border_1().border_color(this.help ? t.accent : t.border).text_size(10).text_color(this.help ? t.accent : t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground).border_color(t.foreground)).tooltip(hint)
-          .on_click(stop((_e, cx) => { this.help = !this.help; cx.notify(); })).child("?"))
-        .child(div().flex_1())
-        .child(div().id("comment-close").size(20).flex().items_center().justify_center().rounded(5).cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(stop((_e, cx) => this.closeComposer(cx))).tooltip("Close (Esc)").child("×")))
-      .child(div().text_size(11).text_color(t.dim).whitespace_normal().child(`${c.path.split("/").pop()} · ${where}`))
-      .when(Boolean(this.help), (e) => e.child(v_flex().gap(2).px(8).py(6).rounded(6).bg(t.raised).text_size(10.5).text_color(t.dim).children(hint.split("\n").map((l) => div().whitespace_normal().child(l)))))
-      .child(div().w_full().child(Textarea.new(this.note).w_full().px(8).py(6).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)))
-      .child(h_flex().items_center().gap(6).flex_wrap()
-        .child(button("comment-add", editing ? "Save" : "Add comment", true, (_e, cx) => this.addComment(cx), "Enter"))
-        .child(link("comment-cancel", "Cancel", t.dim, (_e, cx) => this.closeComposer(cx), "Esc"))
-        .when(Boolean(target) && !c.whole, (e) => e.child(link("comment-copy", this.copied ? "Copied" : "Copy", this.copied ? t.accent : t.dim, (_e, cx) => this.copyTarget(cx), "Copy these lines")))
-        .when(editing, (e) => e.child(div().flex_1()).child(link("comment-delete", "Delete", t.ansi1, (_e, cx) => this.deleteComment(cx), "Remove this comment from the review"))));
+      .child(v_flex().w_full().rounded(6).border_1().border_color(held ? t.ansi1 : t.accent).bg(t.surface).overflow_hidden().text_size(12)
+        .child(this.cardHead(t, where, null).border_b(1).border_color(t.border)
+          .child(div().flex_1())
+          // The how-to lives on this "?": a tooltip on hover, and a click shows it in the box.
+          .child(div().id("comment-help").size(18).flex_none().flex().items_center().justify_center().rounded(9).border_1().border_color(this.help ? t.accent : t.border).text_size(10).text_color(this.help ? t.accent : t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground).border_color(t.foreground)).tooltip(hint)
+            .on_click(stop((_e, cx) => { this.help = !this.help; cx.notify(); })).child("?"))
+          // Editing: the red trash, held to delete, as on the card (no ×: Cancel closes).
+          .when(editing, (e) => e.child(div().id("comment-trash").size(24).flex_none().relative().flex().items_center().justify_center().rounded(5).overflow_hidden().cursor_pointer().text_color(t.ansi1).hover((s) => s.bg(t.ansi1 + "22")).tooltip("Hold to delete")
+            .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.holding = { id: c.editing, start: Date.now() }; this.tickHold(cx); cx.notify(); })
+            .on_mouse_up("left", (_e, cx) => { cx.stop_propagation(); this.releaseDiff(cx); })
+            .when(held > 0, (e) => e.child(div().absolute().left(0).bottom(0).w_full().h(Math.round(24 * held)).bg(t.ansi1 + "55")))
+            .child(svg("mods/reviewer/trash.svg").size(14)))))
+        .child(v_flex().p(10).gap(8)
+          .when(Boolean(this.help), (e) => e.child(v_flex().gap(2).text_size(11).text_color(t.dim).children(hint.split("\n").map((l) => div().whitespace_normal().child(l)))))
+          .child(div().w_full().child(Textarea.new(this.note).w_full().px(10).py(7).rounded(6).border_1().border_color(t.input).bg(t.background).text_size(12).text_color(t.foreground)))
+          // Cancel and the main button on the right.
+          .child(h_flex().items_center().gap(6)
+            .child(div().flex_1())
+            .child(link("comment-cancel", "Cancel", t.dim, (_e, cx) => this.closeComposer(cx), "Esc"))
+            .child(button("comment-add", editing ? "Save" : "Add comment", true, (_e, cx) => this.addComment(cx), "⌘Enter")))));
+  }
+
+  // A comment card's header strip (a saved comment's, or the comment box's):
+  // the fold toggle (`toggle`: its icon, none for the box), the comment icon,
+  // and the lines. The caller adds what follows.
+  cardHead(t, where, toggle) {
+    return h_flex().h(CARD_HEAD).flex_none().px(10).gap(8).items_center().bg(t.raised).text_size(12)
+      .when(Boolean(toggle), (e) => e.child(svg(`mods/reviewer/${toggle}.svg`).size(14).flex_none().text_color(t.dim)))
+      .child(svg("mods/reviewer/comment.svg").size(14).flex_none().text_color(t.accent))
+      .child(div().flex_none().text_color(t.muted).child(where));
   }
 
   item(it, t, colors, target, commented) {
-    const width = this.layoutWidth() - 60, rows = this.docs.get(it.path)?.rows ?? [];
+    const rows = this.docs.get(it.path)?.rows ?? [];
     if (it.kind === "head") {
       const f = it.f, k = this.perFile?.[f.path], parts = f.path.split("/"), name = parts.pop();
       return h_flex().w_full().h(HEAD_H).flex_none().px(10).gap(8).items_center().cursor_pointer().bg(t.raised).border_b(1).border_color(t.border).border_t(1).text_size(12)
         .child(div().w(10).flex_none().text_size(10).text_color(t.dim).child(it.collapsed ? "▸" : "▾"))
+        // The reviewed eye, outlined until the file is marked reviewed, then filled (at HEAD_BOX: a list
+        // row has one click, so headPress tells it from the rest by where it was pressed).
+        .child(div().w(16).flex_none().flex().items_center().justify_center().text_color(it.viewed ? t.accent : t.dim).child(svg(it.viewed ? "mods/reviewer/eye-filled.svg" : "mods/reviewer/eye.svg").size(15)))
         .child(div().w(14).flex_none().text_size(11).text_color(f.status === "A" ? t.ansi2 : f.status === "D" || f.status === "U" ? t.ansi1 : t.blocked).child(f.status))
-        .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().min_w(0).truncate().font_medium().child(name)))
-        .when(it.viewed, (e) => e.child(div().text_size(10).text_color(t.accent).child(it.collapsed ? "✓ Viewed · click to show" : "✓ Viewed")))
+        .child(h_flex().min_w(0).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().min_w(0).truncate().font_medium().child(name)))
+        // Right after the path, a button that copies it (a check for a moment once copied); headPress finds it from the path's length.
+        .child(div().size(COPY_SIZE).flex_none().flex().items_center().justify_center().rounded(4).text_color(this.copiedPath === f.path ? t.accent : t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .child(svg(this.copiedPath === f.path ? "mods/reviewer/check.svg" : "mods/reviewer/copy.svg").size(12)))
+        .child(div().flex_1())
+        .when(it.viewed, (e) => e.child(div().text_size(10).text_color(t.accent).child(it.collapsed ? "Reviewed · click to show" : "Reviewed")))
         .when(Boolean(k), (e) => e.child(div().text_size(10).text_color(t.accent).child(`${k} comment${k > 1 ? "s" : ""}`)))
         .when(f.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${f.add}`))).when(f.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)));
     }
+    // The comment box's place: empty, the box is drawn over it.
+    if (it.kind === "editor") return div().w_full().h(it.height).flex_none();
+    if (it.kind === "gap") return div().w_full().h(it.height).flex_none().border_t(1).border_color(t.border);
     if (it.kind === "note") return div().w_full().h(it.height).flex_none().px(16).flex().items_center().text_color(t.dim).text_size(this.fontSize - 1).child(it.text);
     if (it.kind === "comment") {
       const span = it.whole ? "whole file" : it.from === it.to ? `line ${rows[it.from].number}` : `lines ${rows[it.from].number}–${rows[it.to].number}`;
-      return div().w_full().h(it.height).flex_none().pl(42).pr(12).py(4).cursor_pointer()
-        .child(v_flex().max_w(width).rounded(8).border_1().border_color(it.live ? t.accent : t.accent + "66").bg(t.surface).px(10).py(6).gap(3)
-          .child(div().text_size(10).text_color(it.live ? t.accent : t.dim).child(it.live ? `Comment · ${span} · editing` : `Comment · ${span} · click to edit`))
-          .child(div().text_size(this.fontSize).whitespace_normal().text_color(it.text ? t.foreground : t.dim).child(it.text || "(empty)")));
+      // A card: a header strip with the fold toggle (arrows pointing in at a
+      // line while open, out from it while folded: not chevrons, which read as × this small), the comment icon and the lines it is on;
+      // under it the text. Folded, the header alone, with the text's first line.
+      const lh = this.commentLine(), text = it.text || "(empty)";
+      // At the top right, a pencil (edit) and a red trash (hold to delete: it fills while held).
+      const held = this.holding?.id === it.id ? Math.min(1, (Date.now() - this.holding.start) / HOLD_MS) : 0;
+      const icon = (name, color, hover) => div().size(24).flex_none().relative().flex().items_center().justify_center().rounded(5).overflow_hidden().cursor_pointer().text_color(color).hover((s) => s.bg(hover));
+      return div().w_full().h(it.height).flex_none().pl(this.commentInset()).pr(this.commentInset()).py(6)
+        .child(v_flex().w_full().rounded(6).border_1().border_color(held ? t.ansi1 : t.border).bg(t.surface).overflow_hidden()
+          .child(this.cardHead(t, span, it.closed ? "unfold-vertical" : "fold-vertical").when(!it.closed, (e) => e.border_b(1).border_color(t.border))
+            .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(it.closed ? text.split("\n")[0] : ""))
+            .when(this.holdHint?.id === it.id, (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi1).child("Hold to delete")))
+            .child(icon("edit", t.dim, t.hover).child(svg("mods/reviewer/pencil.svg").size(14)))
+            .child(icon("trash", t.ansi1, t.ansi1 + "22")
+              .when(held > 0, (e) => e.child(div().absolute().left(0).bottom(0).w_full().h(Math.round(24 * held)).bg(t.ansi1 + "55")))
+              .child(svg("mods/reviewer/trash.svg").size(14))))
+          .when(!it.closed, (e) => e.child(div().px(12).pt(8).pb(10).text_size(this.fontSize).line_height(`${lh}px`).whitespace_normal().text_color(it.text ? t.foreground : t.dim).child(text))));
     }
     if (it.kind === "fold") {
-      return h_flex().w_full().h(this.row).flex_none().items_center().cursor_pointer().bg(t.raised + "80").text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .child(div().w(this.gutter + 16).flex_none().text_center().child("⋯"))
-        .child(div().flex_1().min_w(0).truncate().text_size(this.fontSize - 1).child(`${it.count} unchanged line${it.count > 1 ? "s" : ""} · click to show`));
+      // The gutter holds the buttons side by side (which one a click hit is
+      // read from where it was pressed, see foldClick); the rest of the row
+      // shows all the hidden lines.
+      const icon = { all: "unfold-vertical", up: "arrow-up", down: "arrow-down" }, w = this.gutterWidth() / it.buttons.length;
+      return h_flex().w_full().h(it.height).flex_none().items_center().cursor_pointer().bg(t.accent + "12").text_color(t.dim).text_size(this.fontSize - 1)
+        .border_t(1).border_b(1).border_color(t.accent + "26")
+        .child(h_flex().w(this.gutterWidth()).h_full().flex_none().bg(t.accent + "1a").children(it.buttons.map((b) =>
+          div().w(w).h_full().flex_none().flex().items_center().justify_center().text_color(t.accent).hover((s) => s.bg(t.accent + "40").text_color(t.foreground)).child(svg(`mods/reviewer/${icon[b]}.svg`).size(14)))))
+        .child(h_flex().flex_1().min_w(0).h_full().pl(10).gap(10).items_center().hover((s) => s.bg(t.accent + "1f").text_color(t.foreground))
+          .child(div().flex_none().child(`${it.hidden} hidden line${it.hidden > 1 ? "s" : ""}`))
+          .when(Boolean(it.context), (e) => e.child(div().min_w(0).truncate().text_color(t.muted).child(it.context))));
     }
-    const { kind, number, spans } = rows[it.i], i = it.i;
+    const { kind, number, old, spans } = rows[it.i], i = it.i;
     const on = target && target.path === it.path && i >= target.from && i <= target.to, mark = commented.has(`${it.path}|${i}`);
     if (kind === "@") {
       return h_flex().w_full().h(this.row).flex_none().items_center().cursor_pointer().bg(t.raised).border_l(2).border_color(on ? t.accent : NONE)
-        .child(div().w(this.gutter + 16).flex_none()).child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(spans[0].text));
+        .child(div().w(this.gutterWidth()).flex_none()).child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(spans[0].text));
     }
+    if (it.split) return this.splitRow(it, t, colors, target, commented);
     // Added and removed rows get a clear tint (stronger when targeted), a
     // colored sign column and a tinted gutter, like a GitHub diff.
     const tint = kind === "+" ? colors.added : kind === "-" ? colors.removed : null;
@@ -1077,9 +1355,29 @@ export default class Changes extends View {
     return h_flex().w_full().h(it.height).flex_none().cursor_pointer().border_l(2).border_color(on ? t.accent : mark ? t.accent + "66" : NONE)
       .when(Boolean(tint), (e) => e.bg(tint + (on ? "5c" : "30")))
       .when(!tint && on, (e) => e.bg(t.selected))
-      .child(div().w(this.gutter).flex_none().text_right().pr(4).when(Boolean(tint), (e) => e.bg(tint + "26")).text_color(on ? t.foreground : tint ? t.foreground + "cc" : t.dim).child(number === undefined ? "" : String(number)))
+      .children([kind === "+" ? undefined : old, kind === "-" ? undefined : number].map((n) => div().w(this.gutter).flex_none().text_right().pr(6).when(Boolean(tint), (e) => e.bg(tint + "26")).text_color(on ? t.foreground : tint ? t.foreground + "cc" : t.dim).child(n === undefined ? "" : String(n))))
       .child(div().w(16).flex_none().text_center().font_bold().text_color(tint ?? NONE).child(kind === "+" ? "+" : kind === "-" ? "−" : " "))
       .child(lines > 1 ? v_flex().flex_1().min_w(0).children(visual.map((l) => div().h(this.row).flex_none().child(code(l)))) : h_flex().flex_1().min_w(0).whitespace_nowrap().children(spans.map((s) => s.cls ? div().text_color(colors[s.cls] ?? t.foreground).child(s.text) : div().child(s.text))));
+  }
+
+  // A row of the split view: the old side on the left (its old line number), the new on the
+  // right (its new number), a 1px line between; a side with nothing is a dim blank.
+  splitRow(it, t, colors, target, commented) {
+    const rows = this.docs.get(it.path)?.rows ?? [], cols = this.builtHalf;
+    const span = (s) => s.cls ? div().text_color(colors[s.cls] ?? t.foreground).child(s.text) : div().child(s.text);
+    const half = (i, side) => {
+      if (i === null) return div().flex_1().min_w(0).h_full().bg(t.raised + "66");
+      const r = rows[i], kind = r.kind, tint = kind === "+" ? colors.added : kind === "-" ? colors.removed : null;
+      const on = target && target.path === it.path && i >= target.from && i <= target.to, mark = commented.has(`${it.path}|${i}`);
+      const n = side === "l" ? (kind === "+" ? undefined : r.old) : (kind === "-" ? undefined : r.number);
+      const lines = this.rowLines(r, cols), visual = lines > 1 ? this.wrapSpans(r.spans, cols) : [r.spans];
+      return h_flex().flex_1().min_w(0).h_full().items_start().overflow_hidden().border_l(2).border_color(on ? t.accent : mark ? t.accent + "66" : NONE)
+        .when(Boolean(tint), (e) => e.bg(tint + (on ? "5c" : "30"))).when(!tint && on, (e) => e.bg(t.selected))
+        .child(div().w(this.gutter).h_full().flex_none().text_right().pr(6).when(Boolean(tint), (e) => e.bg(tint + "26")).text_color(on ? t.foreground : tint ? t.foreground + "cc" : t.dim).child(n === undefined ? "" : String(n)))
+        .child(div().w(16).flex_none().text_center().font_bold().text_color(tint ?? NONE).child(kind === "+" ? "+" : kind === "-" ? "−" : " "))
+        .child(v_flex().flex_1().min_w(0).children(visual.map((l) => h_flex().h(this.row).flex_none().whitespace_nowrap().children(l.map(span)))));
+    };
+    return h_flex().w_full().h(it.height).flex_none().cursor_pointer().child(half(it.l, "l")).child(div().w(1).h_full().flex_none().bg(t.border)).child(half(it.r, "r"));
   }
 
   // Spans cut into lines of at most `cols` characters, splitting a span where it crosses the edge.
@@ -1103,78 +1401,87 @@ export default class Changes extends View {
     else if (this.key() !== this.context || (request?.id !== this.tried && this.requestedFile(request) !== null)) this.refresh(cx);
     const size = codeSize();
     if (size !== this.fontSize) { this.fontSize = size; this.row = rowOf(size); this.measure(); }
-    // "Full file" may have been switched in another copy of the panel.
-    else if (this.full() !== this.builtFull || this.wrapOn() !== this.builtWrap) { if (this.wrapOn() !== this.builtWrap) this.measure(); else this.rebuild(); }
+    // Wrapping or the split view may have been switched in another copy of the panel.
+    else if (this.wrapOn() !== this.builtWrap || this.splitOn() !== this.builtSplit) this.measure();
     // The dialog reports a sent review through a shared key; the draft goes.
     const sent = shared(SENT), p = this.pending;
     if (p && sent?.id === p.id) cx.timer.after(1, (cx) => this.sentDone(p, cx));
     const focus = this.handle.is_focused(); this.ring = focus;
     const t = theme(), colors = palette(props()?.palette, t), add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
-    const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
-    const target = this.target(), n = this.comments.length, cur = this.current(), canAsk = Boolean(cur && this.docs.get(cur)?.rows.length);
+    const target = this.target(), n = this.comments.length;
     const commented = new Set();
     for (const it of this.items) if (it.kind === "comment") for (let j = it.from; j <= it.to; j++) commented.add(`${it.path}|${j}`);
     const wide = this.wideList(), perFile = {};
     for (const c of this.comments) perFile[c.path] = (perFile[c.path] ?? 0) + 1;
     this.perFile = perFile;
-    const viewedCount = this.files.filter((f) => this.isViewed(f.path)).length, topPath = this.topShown;
+    const viewedCount = this.files.filter((f) => this.isViewed(f.path)).length, pinned = this.sticky(), fullPath = this.mainFile() ?? "", fullDoc = this.docs.get(fullPath), fullOn = this.full(fullPath), fullCan = Boolean(fullDoc?.gaps.length);
+    this.drawnY = this.scrollY();
     const button = (id, label, primary, action) => div().id(id).h(24).px(10).flex().items_center().rounded(6).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground).text_size(12).font_medium().cursor_pointer().hover((s) => s.opacity(0.88)).on_click(action).child(label);
     const link = (id, label, action) => div().id(id).h(24).px(8).flex().items_center().rounded(6).text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(action).child(label);
     // In a pane Herdr draws the frame (border, focus ring, a header naming it "Changes"); elsewhere the panel draws its own.
     const here = this.here(), framed = !here;
     this.syncTab(here, cx);
     return v_flex().id("changes").size_full().min_h(0).relative().overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13).track_focus(this.handle)
-      .when(framed, (e) => e.rounded(10).border_1().border_color(focus || this.typing || this.composer ? t.accent : t.border))
-      // A click on the panel's own background takes the keyboard, like clicking a pane (never from the comment box or the commit input).
-      .on_mouse_down("left", (_e, cx) => { if (!this.typing && !this.composer) this.handle.focus(); cx.notify(); })
+      .when(framed, (e) => e.rounded(10).border_1().border_color(focus || this.composer ? t.accent : t.border))
+      // A click on the panel's own background takes the keyboard, like clicking a pane (never from the comment box).
+      .on_mouse_down("left", (_e, cx) => { if (!this.composer) this.handle.focus(); cx.notify(); })
       .on_size_change((size, cx) => { const w = this.size?.width; this.size = size; if (w !== size.width) { this.rebuild(); cx.notify(); } })
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
-        else if (e.key === "escape" && this.composer) { this.closeComposer(cx); cx.stop_propagation(); }
+        if (e.key === "escape" && this.composer) { this.closeComposer(cx); cx.stop_propagation(); }
         else if (e.key === "escape" && this.overlay) { closeOverlay(this.overlay); cx.stop_propagation(); }
         else if (e.key === "enter" && (e.modifiers?.platform || e.modifiers?.control) && this.composer) { this.addComment(cx); cx.stop_propagation(); }
       })
       .child(h_flex().h(framed ? 42 : 38).flex_none().px(framed ? 14 : 10).gap(8).items_center().border_b(1).border_color(t.border)
         .when(framed, (e) => e.child(div().font_semibold().child("Changes")))
-        .child(div().h(24).px(8).flex().items_center().rounded(6).border_1().border_color(t.border).text_size(12).text_color(t.muted).child(`${this.files.length} files${viewedCount ? ` · ${viewedCount} viewed` : ""}`))
+        .child(div().h(24).px(8).flex().items_center().rounded(6).border_1().border_color(t.border).text_size(12).text_color(t.muted).child(`${this.files.length} files${viewedCount ? ` · ${viewedCount} reviewed` : ""}`))
         .child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`))
         .when(Boolean(this.root) && this.hasHead, (e) => e.child(this.scopePicker(t)))
         .child(div().flex_1())
         .when(Boolean(here), (e) => e.child(this.tabToggle(t, here)))
         // Full file: the icon shows what a click does (unfold when folded, fold when the whole file shows).
-        .when([...this.docs.values()].some((d) => d.gaps.length), (e) => e.child(div().id("full-file").size(24).flex().items_center().justify_center().rounded(6).border_1().border_color(this.full() ? t.accent : t.border).bg(this.full() ? t.accent + "22" : NONE).text_color(this.full() ? t.accent : t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip(this.full() ? "Fold the unchanged lines" : "Show the whole file").on_click((_e, cx) => this.toggleFull(cx))
-          .child(svg(this.full() ? "mods/reviewer/fold-vertical.svg" : "mods/reviewer/unfold-vertical.svg").size(13))))
-        .when(n > 0, (e) => e.child(link("review-discard", "Discard", (_e, cx) => this.setComments([], cx))).child(button("review-submit", `Submit review · ${n}`, true, (_e, cx) => this.submit(cx))))
-        .when(n === 0 && canAsk, (e) => e.child(button("ask", "Ask about diff", false, (_e, cx) => this.askAbout(cur, null, cx)))))
+        // Unified or split: two icon buttons as one control, the shown view's lit.
+        .child(h_flex().id("view-mode").h(24).flex_none().rounded(6).border_1().border_color(t.border).overflow_hidden().children([["unified", "rows-2", "Unified view"], ["split", "columns-2", "Split view: old on the left, new on the right"]].map(([mode, icon, tip]) => {
+          const on = (mode === "split") === this.splitOn();
+          return div().id(`view-${mode}`).w(26).h_full().flex().items_center().justify_center().bg(on ? t.accent + "22" : NONE).text_color(on ? t.accent : t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground)).tooltip(tip)
+            .on_click((_e, cx) => this.setSplit(mode === "split", cx)).child(svg(`mods/reviewer/${icon}.svg`).size(13));
+        })))
+        // Full file, shown while any file has folds; it works on the file most in view, and is dimmed
+        // when that one has nothing folded (an added file, say).
+        .when([...this.docs.values()].some((d) => d.gaps.length), (e) => e.child(div().id("full-file").size(24).flex().items_center().justify_center().rounded(6).border_1().border_color(fullOn ? t.accent : t.border).bg(fullOn ? t.accent + "22" : NONE).text_color(fullOn ? t.accent : t.dim)
+          .when(fullCan, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => this.toggleFull(cx))).when(!fullCan, (e) => e.opacity(0.45))
+          .tooltip(!fullCan ? `Nothing folded in ${fullPath.split("/").pop() || "this file"}` : `${fullOn ? "Fold the unchanged lines of" : "Show the whole of"} ${fullPath.split("/").pop()}`)
+          .child(svg(fullOn ? "mods/reviewer/fold-vertical.svg" : "mods/reviewer/unfold-vertical.svg").size(13))))
+        .when(n > 0, (e) => e.child(link("review-discard", "Discard", (_e, cx) => this.setComments([], cx))).child(button("review-submit", `Submit review · ${n}`, true, (_e, cx) => this.submit(cx)))))
       .when(!wide, (e) => e.child(this.fileList(t, perFile, false)))
       .when(this.limited, el => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child("Showing the first 1,000 changed files")))
       .child(h_flex().flex_1().min_h(0).items_stretch()
         // The file list as a column on the left (the default) or the right of the diff, in a wide view.
         .when(wide && this.side() === "left", (e) => e.child(this.fileList(t, perFile, "left")))
-        .child(v_flex().flex_1().min_w(0).min_h(0).relative().font_family(codeFont()).text_size(this.fontSize)
-        // The file at the top of the list, with its Viewed toggle (a row in the list can hold one click only).
-        .when(Boolean(topPath), (e) => e.child(h_flex().flex_none().h(30).px(10).gap(8).items_center().bg(t.surface).border_b(1).border_color(t.border).text_size(11)
-          .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(topPath))
-          .child(h_flex().id("top-viewed").h(22).px(8).gap(5).items_center().rounded(5).border_1().border_color(this.isViewed(topPath) ? t.accent : t.border).bg(this.isViewed(topPath) ? t.accent + "22" : NONE).text_color(this.isViewed(topPath) ? t.accent : t.muted).cursor_pointer().hover((s) => s.bg(t.hover))
-            .tooltip("Mark as viewed: it folds, and stays folded until it changes").on_click((_e, cx) => this.toggleViewed(topPath, cx)).child(this.isViewed(topPath) ? "✓" : "○").child("Viewed"))))
+        .child(v_flex().flex_1().min_w(0).min_h(0).relative().overflow_hidden().font_family(codeFont()).text_size(this.fontSize)
         .child(div().id("changes-diff-x").flex_1().min_h(0).w_full().overflow_x_scrollbar()
-          .child(div().w_full().min_w(this.diffWidth).h_full().child(v_virtual_list("changes-diff", this.items.length, this.sizes.length ? this.sizes : this.row, (i) => this.items[i].key,
+          // Where a press lands across the diff (layout pixels; the event's are the screen's), for a fold's gutter buttons.
+          .child(div().w_full().min_w(this.diffWidth).h_full().on_mouse_down("left", (e, cx) => this.pressDiff(e, cx)).on_mouse_move((e, cx) => this.dragDiff(e, cx)).on_mouse_up("left", (_e, cx) => this.releaseDiff(cx))
+            .on_mouse_down("right", (e, cx) => this.pressDiff(e, cx, "right")).on_mouse_up("right", (_e, cx) => this.releaseDiff(cx))
+            // The sticky header follows the scroll: redraw on each wheel step (the offset read is the list's, already moved).
+            .on_scroll_wheel((_e, cx) => cx.notify()).child(v_virtual_list("changes-diff", this.items.length, this.sizes.length ? this.sizes : this.row, (i) => this.items[i].key,
             (range) => this.items.slice(range.start, range.end).map((it) => this.item(it, t, colors, target, commented))).size_full().track_scroll(this.scroll)
-            .on_item_click((k, cx) => this.itemClick(k, cx))
-            .on_item_secondary_click((k, _e, cx) => this.itemAsk(k, cx)))))
-        .child(Scrollbar.vertical("changes-diff").viewport_from_layout().absolute().inset_0())
-        .when(canAsk && !this.composer && n === 0, (e) => e.child(div().absolute().bottom(6).right(14).px(8).py(3).rounded(6).bg(t.raised + "e0").text_size(10).text_color(t.dim).child("Click a line to comment · right-click to ask"))))
+            .on_item_click((k, cx) => this.itemClick(k, cx)))))
+        // The comment box over its gap in the list, moving with the scroll; its
+        // measured height sizes the gap. Drawn under the sticky header.
+        .when(Boolean(this.composer) && this.editorAt >= 0, (e) => e.child(div().id("comment-place").absolute().left(0).right(0).top(this.tops[this.editorAt] - this.drawnY)
+          .on_size_change((size, cx) => { const h = Math.ceil(size.height / (Number(settings().zoom) || 1)); if (h > 0 && h !== this.boxH) { this.boxH = h; this.rebuild(); cx.notify(); } })
+          .child(this.box(t, target))))
+        // The sticky header: a copy of the file's own header, drawn over the top
+        // of the diff. Every press on it stops here, or it would reach the row under it.
+        .when(Boolean(pinned), (e) => e.child(div().id("sticky-head").absolute().left(0).right(0).top(pinned.top).shadow_md()
+          .on_mouse_down("left", (ev, cx) => { this.stickyX = ev.local_position ? ev.local_position.x / (Number(settings().zoom) || 1) : null; cx.stop_propagation(); })
+          .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); this.headPress(pinned.it.path, this.stickyX, true, cx); })
+          .child(this.item(pinned.it, t, colors, target, commented))))
+        .child(Scrollbar.vertical("changes-diff").viewport_from_layout().absolute().inset_0()))
         // Wide: the file list is a column beside the diff.
-        .when(wide && this.side() === "right", (e) => e.child(this.fileList(t, perFile, "right")))
-        // The comment box, a card floating over the top-right of the diff while it is open (a strip below it on a narrow panel).
-        .when(Boolean(this.composer) && !this.narrow(), (e) => e.child(this.box(t, target, false))))
-      // Narrow panel: the comment box is a strip under the diff instead of a column beside it.
-      .when(Boolean(this.composer) && this.narrow(), (e) => e.child(this.box(t, target, true)))
-      .when(Boolean(this.note_), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note_)))
-      .when(!this.overlay, (e) => e.child(h_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
-        .child(div().id("commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1().border_color(this.typing ? t.accent : t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
-        .child(div().id("commit").h(32).px(14).flex().items_center().rounded(8).bg(enabled ? t.solid : t.raised).text_color(enabled ? t.solid_foreground : t.dim).text_size(12).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commit(cx)).child(this.busy ? "Committing…" : "Commit"))));
+        .when(wide && this.side() === "right", (e) => e.child(this.fileList(t, perFile, "right"))))
+      .when(Boolean(this.note_), (e) => e.child(div().flex_none().px(10).py(6).border_t(1).border_color(t.border).text_size(11).text_color(t.ansi1).child(this.note_)));
   }
 
   // One button moves the review between its tab and a tab of its own: "Own tab"
@@ -1191,16 +1498,29 @@ export default class Changes extends View {
       .child(svg(others ? "mods/reviewer/own-tab.svg" : "mods/reviewer/back.svg").size(13)).child(label);
   }
 
-  // A press on a list row: its key says what it is (`h:<path>` header, `r:<i>:<path>` line, `f:<gap>:<path>` fold, `c:<id>` comment).
+  // A press on a list row: its key says what it is (`h:<path>` header, `r:<i>:<path>` line, `z:<gap>:<path>` a fold, `c:<id>` comment).
   itemClick(k, cx) {
     const kind = k[0], rest = k.slice(2), j = rest.indexOf(":");
-    if (kind === "h") this.toggleFold(rest, cx);
-    else if (kind === "c") { if (rest !== this.composer?.editing) this.editComment(rest, cx); }
-    else if (kind === "f") this.unfold(rest.slice(j + 1), Number(rest.slice(0, j)), cx);
-    else if (kind === "r") this.clickRow(rest.slice(j + 1), Number(rest.slice(0, j)), cx);
+    if (kind === "h") this.headPress(rest, this.pressX, false, cx);
+    // A comment: the header's fold toggle folds or opens it, the pencil edits it (the trash works by holding, in pressDiff).
+    else if (kind === "c") {
+      if (this.pressCard === "edit") { if (rest !== this.composer?.editing) this.editComment(rest, cx); }
+      else if (this.pressCard === "toggle") { if (this.closedComments.has(rest)) this.closedComments.delete(rest); else this.closedComments.add(rest); this.rebuild(); cx.notify(); }
+      else if (rest !== this.composer?.editing) this.editComment(rest, cx);
+    }
+    else if (kind === "z") this.foldClick(k, rest.slice(j + 1), Number(rest.slice(0, j)), cx);
   }
-  // Right-click on a line (or a hunk header): ask the agent about it.
+  // A click on a fold: the gutter button under the press (`pressX`, from the
+  // diff's own mouse-down, since a list row can't hold handlers), else all of it.
+  foldClick(k, path, g, cx) {
+    const it = this.items.find((x) => x.key === k), w = this.gutterWidth();
+    if (!it) return;
+    const x = this.pressX;
+    this.unfold(path, g, x != null && x >= 0 && x < w ? it.buttons[Math.min(it.buttons.length - 1, Math.floor(x / (w / it.buttons.length)))] : "all", cx);
+  }
+  // Right-click on a line (or a hunk header, or the fold that stands for one): ask the agent about it.
   itemAsk(k, cx) {
+    if (k[0] === "z") { const it = this.items.find((x) => x.key === k); if (it?.hunk >= 0) k = `r:${it.hunk}:${it.path}`; else return; }
     if (k[0] !== "r") return;
     const rest = k.slice(2), j = rest.indexOf(":"), i = Number(rest.slice(0, j)), path = rest.slice(j + 1), d = this.docs.get(path), r = d?.rows[i];
     if (!r || r.kind === "") return;
@@ -1221,18 +1541,18 @@ export default class Changes extends View {
         }
         const f = r.f, k = perFile[f.path];
         return h_flex().id(`change-${f.path}`).h(28).flex_none().pr(8).pl(indent).gap(8).items_center().rounded(7).cursor_pointer().when(this.current() === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.pick(f.path, cx))
-          // The viewed checkbox: a viewed file folds in the diff, and a folder of viewed files folds here.
-          .child(div().id(`viewed-${f.path}`).size(14).flex_none().flex().items_center().justify_center().rounded(3).border_1().border_color(this.isViewed(f.path) ? t.accent : t.border).bg(this.isViewed(f.path) ? t.accent + "33" : NONE).text_size(10).text_color(t.accent).tooltip("Viewed").on_click((_e, cx) => { cx.stop_propagation(); this.toggleViewed(f.path, cx); }).child(this.isViewed(f.path) ? "✓" : ""))
+          // The reviewed eye (filled once reviewed): a reviewed file folds in the diff, and a folder of reviewed files folds here.
+          .child(div().id(`viewed-${f.path}`).w(16).h(16).flex_none().flex().items_center().justify_center().rounded(3).cursor_pointer().text_color(this.isViewed(f.path) ? t.accent : t.dim).hover((s) => s.text_color(t.foreground))
+            .tooltip(this.isViewed(f.path) ? "Reviewed · click to unmark" : "Mark as reviewed").on_click((_e, cx) => { cx.stop_propagation(); this.toggleViewed(f.path, cx); })
+            .child(svg(this.isViewed(f.path) ? "mods/reviewer/eye-filled.svg" : "mods/reviewer/eye.svg").size(15)))
           .child(div().w(14).text_size(11).text_color(f.status === "A" ? t.ansi2 : f.status === "D" ? t.ansi1 : f.status === "U" ? t.ansi1 : t.blocked).child(f.status))
           .child(h_flex().flex_1().min_w(0).child(div().min_w(0).truncate().child(r.name)))
-          // One speech bubble: the draft count when there are drafts, and a click comments on the whole file.
-          .child(h_flex().id(`comment-file-${f.path}`).h(18).min_w(18).px(k ? 5 : 0).gap(3).items_center().justify_center().rounded(4).cursor_pointer()
-            .when(Boolean(k), (e) => e.bg(t.accent + "33").text_size(10).text_color(t.foreground))
-            .when(!k, (e) => e.text_color(t.muted))
-            .hover((s) => s.bg(k ? t.accent + "55" : t.hover).text_color(t.foreground))
-            .tooltip(k ? `${k} draft comment${k > 1 ? "s" : ""} · click to comment on the whole file` : "Comment on the whole file")
-            .on_click((_e, cx) => { cx.stop_propagation(); this.commentFile(f.path, cx); })
-            .when(Boolean(k), (e) => e.child(String(k))).child(svg("mods/reviewer/comment.svg").size(k ? 10 : 12)))
+          // A file with draft comments gets a badge with their count; a click goes to the first one.
+          .when(Boolean(k), (e) => e.child(h_flex().id(`comment-file-${f.path}`).h(18).px(5).gap(3).items_center().justify_center().rounded(4).cursor_pointer()
+            .bg(t.accent + "33").text_size(10).text_color(t.foreground).hover((s) => s.bg(t.accent + "55"))
+            .tooltip(`${k} draft comment${k > 1 ? "s" : ""} · click to go to the first`)
+            .on_click((_e, cx) => { cx.stop_propagation(); this.firstComment(f.path, cx); })
+            .child(String(k)).child(svg("mods/reviewer/comment.svg").size(10))))
           .when(f.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${f.add}`))).when(f.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)));
       })).when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(this.error || (this.loading ? "Loading changes…" : !this.root ? "No folder" : this.scope === "work" ? "No uncommitted changes" : "No changes in this scope"))));
   }

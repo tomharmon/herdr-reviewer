@@ -11,45 +11,62 @@ message.
 ## What it does
 
 - **Syntax-colored diffs** in One Dark Pro (or `dark-plus`, or your
-  terminal theme's ansi colors), with line numbers, hunk headers and
-  clearly tinted added and removed rows.
+  terminal theme's ansi colors), with old and new line numbers side by
+  side and clearly tinted added and removed rows. A toggle in the header
+  switches between the unified view and a split view, old on the left and
+  new on the right (remembered).
 - **The whole file, not just the hunks.** The unchanged lines between the
-  changes are folded into "N unchanged lines" rows; click one to show
-  those lines, or turn on *Full file* in the header to scroll the whole
-  file like an editor's diff view (remembered).
+  changes are folded into one row each, like GitLab's: **↑** in its gutter
+  shows the 15 lines over the code below, **↓** the 15 under the code
+  above, and with 15 or fewer left a single **↕** shows them all (as does a
+  click anywhere else on the row). The row names the function the next
+  change is in, in place of git's `@@` header. Or turn on
+  *Full file* in the header to scroll the whole file like an editor's diff
+  view. It works on the file that fills most of the view and keeps your
+  place.
 - **Four review scopes**: *Uncommitted* (working tree vs `HEAD`),
   *Last commit* (that commit plus whatever is uncommitted), *vs main*
-  (everything since the branch left its base, committed or not), or any
-  one commit on its own, picked from the same list: the branch's own
-  commits when it has left its base, else the last 100. A branch
+  (everything since the branch left its base, committed or not), or
+  commits from the same list: the branch's own commits when it has left
+  its base, else the last 100. Click a commit to review it on its own, or
+  tick the checkboxes of several to review them together; ticking two
+  ticks the ones between them too, like a pull request's commit range. A branch
   that has left its base opens in *vs main*; the choice is remembered per
   repo.
 
   ![Scope picker](screenshots/scope-picker.png)
 
-- **Comments on lines, ranges, hunks or whole files.** Click a line to
-  open the comment box, click another line to widen the range, click a hunk
-  header to target the hunk, or the speech bubble on a file to comment on
-  the whole file (binaries and images included).
+- **Comments on lines, ranges and hunks.** Click a line to comment on it,
+  or drag across lines and let go to comment on all of them. The box opens
+  inline under them with just Add comment and Cancel. Saved comments sit
+  under their lines as cards. The toggle at a card's left folds it to one
+  line, the pencil at its right edits it, and holding the red trash deletes
+  it. In the file tree,
+  a file with draft comments shows their count; click it to jump to the
+  first one.
 
   ![Comment box](screenshots/comment-box.png)
 
 - **Inline draft comments** sit under their lines across any number of
   files, each file shows a badge with its count, and the header reads
-  "Submit review · N". Click a comment to edit or delete it. Drafts survive
+  "Submit review · N". Drafts survive
   reloads and restarts, and each scope keeps its own set.
 
   ![Inline comments](screenshots/inline-comments.png)
 
-- **Submit review** builds one message, sorted by file and line, each
-  comment under a `### path, lines a-b` heading with the quoted lines, and
+- **Submit review** builds one message in the plain format of
+  [herdr-reviewr](https://github.com/persiyanov/herdr-reviewr): a
+  `Worktree:` line and what is reviewed, then per comment, sorted by file
+  and line, a `path:3-7` line, the picked lines with their `+`/`-` signs,
+  and the comment, a blank line between comments. It
   hands it to a send dialog where you pick the agent, add a note and send.
 
   ![Send dialog](screenshots/send-dialog.png)
 
 - **Ask the agent about anything in the diff**, no review needed.
-  Right-click a line or a hunk header to ask about just that, or click
-  "Ask about diff" to send the whole open file's diff. The same dialog
+  Right-click a line to ask about it, or right-drag across lines and let
+  go to ask about all of them, or run
+  `reviewer.ask` to send the whole open file's diff. The same dialog
   opens with the lines attached, you type your question, and it lands in
   the agent's terminal as one message. With no agent in the space it
   starts the most-used installed agent on that space’s machine in a new tab
@@ -61,7 +78,8 @@ message.
 
   ![The review in the agent's terminal](screenshots/review-in-agent.png)
 
-Everything the shipped panel did (file list, diff, commit box) stays.
+The file list and diff of the shipped panel stay; its commit box is gone,
+since Reviewer is for reviewing, not committing.
 
 ## Install
 
@@ -98,7 +116,7 @@ The review belongs to a tab, like any pane:
   to ‹tab›**: it puts the review back beside the pane it left, closes the
   Review tab and shows the old tab, laid out as before. While the review is
   away, Changes stays lit in the old tab and takes you to it; in the Review
-  tab it goes back. The move keeps your drafts, viewed marks and scope, and
+  tab it goes back. The move keeps your drafts, reviewed marks and scope, and
   reopens on the file you were at. `reviewer.tab` does the same as the
   button.
 - A Reviewer pane reviews the repo of its own tab: the terminal you last
@@ -109,17 +127,19 @@ split, zoom and close buttons (zoom shows only the review in its tab, and
 back). Reviewer still works as a layout block (the side panel) or a dialog,
 where it draws its own frame. To pop it up as a dialog, bind a key in
 `keys.json`: `"cmd-r": "mod.open:reviewer"`. The same key and Esc close it,
-it has no commit bar, and it closes itself once a review or question is
+and it closes itself once a review or question is
 sent. From a script, `herdr-app do pane.split '{"direction":"right","mod":"reviewer","props":{"as":"pane"}}'`
 opens it as the Changes button does.
 
 All changed files scroll in one list, like a GitHub or GitLab review: each
-file has a header (click it to fold the file), and the tree jumps to a file.
-Tick a file's checkbox in the tree, or press *Viewed* in the bar above the
-diff (it names the file at the top), to mark it viewed: its diff folds to the
-header, and a folder whose files are all viewed folds in the tree. A viewed
-mark is kept with the file's diff and drops by itself when that diff
-changes. Marks are per repo and scope.
+file has a header (click it to fold the file; the copy icon after the path
+copies the path) that sticks to the top while
+you scroll through that file and is pushed off by the next one, and the tree
+jumps to a file. Click the eye in a file's header or its tree row to mark
+it reviewed: the eye fills in, the diff folds to the header, and a folder
+whose files are all reviewed folds in the tree. A reviewed mark is kept
+with the file's diff and drops by itself when that diff changes. Marks are
+per repo and scope.
 
 The changed files show as a folder tree (single-child folder chains are one
 row); in a view 900px wide or more the list is a column beside the diff.
@@ -128,7 +148,7 @@ in and out of it like a terminal pane, and clicking it takes focus; the border
 turns to the accent color while it holds the keyboard.
 Long diff lines wrap (`reviewer.wrap` toggles). Untracked files show their
 line count on every refresh, the diff opens on the file you picked last in
-the repo, and the comment box has a *Copy* button for the picked lines. *vs
+the repo. *vs
 main* compares against `origin/<base>` when it exists, like a pull request.
 
 Or ask the agent in your Herdr window to add
@@ -146,7 +166,7 @@ mod opened as an overlay of itself.
 
 The mod's version is the `version` field in `mods/reviewer/mod.json`, and
 each release is tagged `v<version>` in this repo. Installed copies carry no
-git history, so quote that field when reporting a problem. Version 0.11.0 was
+git history, so quote that field when reporting a problem. Version 0.13.0 was
 last tested on Herdr 0.1.18 (`herdr-app` 0.1.18, `herdr` 0.9.5).
 
 ## Commands and props
@@ -160,8 +180,9 @@ default):
 | `reviewer.ask` | Ask the agent about the whole open diff |
 | `reviewer.clear` | Discard the shown scope's drafts |
 | `reviewer.scope` | Cycle Uncommitted, Last commit and vs main |
-| `reviewer.full` | Show or fold the unchanged lines (*Full file*) |
+| `reviewer.full` | Show or fold the unchanged lines of the file most in view (*Full file*) |
 | `reviewer.wrap` | Turn the wrapping of long diff lines off or on |
+| `reviewer.split` | Switch between the unified and the split view |
 | `reviewer.side` | Put the file tree on the left or the right of the diff |
 | `reviewer.tab` | Move the review into a tab of its own, or back beside the pane it left |
 
@@ -193,7 +214,7 @@ that isn't in the repo leaves the scope as it was and shows a message.
 
 Then reveal Reviewer's block using `layout.select` and `layout.show`.
 Reviewer selects the file and loads its diff after refreshing, including when
-a refresh or commit is already running. The request is consumed once; opening
+a refresh is already running. The request is consumed once; opening
 the same file again keeps its diff open. A newer request survives an older
 refresh. A request for another repository or machine waits until the
 reviewer shows that repository, for up to 30 seconds; after that it is

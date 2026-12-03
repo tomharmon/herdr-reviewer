@@ -10,12 +10,14 @@ export function pickAgent() {
   return list.find((a) => a.focused) ?? list.find((a) => a.status === "idle") ?? list[0] ?? null;
 }
 
-/** `title`: a short label (the file and lines). `context`: the text the agent gets, already formatted.
+/** `heading`: the dialog's heading (default "Ask the agent"). `title`: a short label beside it (the file and lines).
+ *  `context`: the text the agent gets, already formatted. `optionalNote`: the note may be left empty
+ *  (a review); otherwise Send asks for one.
  *  `sent`: a shared key the dialog sets to { id, at } once the text went out;
  *  `id` is unique per send, so the caller knows which send it was.
  *  Resolves "dialog" (opened), "sent" (sent directly) or "none" (nowhere to send). */
-export async function ask({ title, context, sent, id }) {
-  try { openOverlay({ mod: "reviewer", kind: "dialog", width: context ? 680 : 560, height: context ? 560 : 250, props: { dialog: true, title, context, sent, sentId: id } }); return "dialog"; }
+export async function ask({ heading, title, context, sent, id, optionalNote }) {
+  try { openOverlay({ mod: "reviewer", kind: "dialog", width: context ? 680 : 560, height: context ? 560 : 250, props: { dialog: true, heading, title, context, sent, sentId: id, optionalNote } }); return "dialog"; }
   catch (e) { console.log(`the send dialog could not open, sending directly: ${e}`); }
   const agent = pickAgent();
   if (!agent) { notify({ title: "No agent in this space", body: "Start an agent in this space first.", level: "warning" }); return "none"; }
