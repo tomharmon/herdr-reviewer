@@ -95,7 +95,8 @@ is a clone of the shipped `changes` mod rather than the shipped mod itself.
 
 Optionally bind a key to pop Reviewer up as a dialog, in `keys.json`:
 `"cmd-r": "mod.open:reviewer"`. The same key and Esc close it, it has no
-commit bar, and it closes itself once a review or question is sent.
+commit bar, and it closes itself once a review or question is sent. The
+↗ button in the panel header opens the same dialog.
 
 The changed files show as a folder tree (single-child folder chains are one
 row); in a view 900px wide or more the list is a column beside the diff.
@@ -120,7 +121,7 @@ mod opened as an overlay of itself.
 
 The mod's version is the `version` field in `mods/reviewer/mod.json`, and
 each release is tagged `v<version>` in this repo. Installed copies carry no
-git history, so quote that field when reporting a problem. Version 0.7.0 was
+git history, so quote that field when reporting a problem. Version 0.8.0 was
 last tested on Herdr 0.1.18 (`herdr-app` 0.1.18, `herdr` 0.9.5).
 
 ## Commands and props

@@ -420,3 +420,4 @@ fill, `foreground` text at 13px. Top to bottom:
 - The comment box has Copy (the target rows' code, no headers, numbers or signs).
 - The file list is a folder tree (`treeRows()`, single-child chains merged,
   folders collapse); at 900px or wider it is a 280px column right of the diff.
+- A "↗" button in the panel header (not shown in the dialog) runs `mod.open` with `{ name: "reviewer" }`.
