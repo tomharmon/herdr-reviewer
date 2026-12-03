@@ -320,10 +320,11 @@ export default class Changes extends View {
     }
   }
 
-  // This copy's pane when it is one of several panes of its tab (a mod pane, found by being the focused reviewer pane), else null.
+  // The reviewer pane to pop out of the shown tab: the focused one, else the tab's only one; null when there is none or it is alone in its tab.
   mine() {
-    const f = focused(), all = panes(), me = all.find((p) => p.mod === "reviewer" && p.pane === f?.pane);
-    return me && all.filter((p) => p.tab === me.tab).length > 1 ? me : null;
+    const f = focused(), all = panes().filter((p) => p.tab === f?.tab), mods = all.filter((p) => p.mod === "reviewer");
+    const me = mods.find((p) => p.pane === f?.pane) ?? (mods.length === 1 ? mods[0] : null);
+    return me && all.length > 1 ? me : null;
   }
   popOut(cx) {
     const me = this.mine();

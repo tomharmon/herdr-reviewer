@@ -103,7 +103,7 @@ window-wide and follows you into every tab, a pane belongs to its tab. To get
 a Changes button that does this, clone Herdr's `tabs` mod and make its
 Changes button run that `pane.split` (and `pane.close` on the tab's reviewer
 pane when it is open). A ↗ button in the header of a reviewer pane pops it
-out into a tab of its own.
+out into a tab of its own (it shows when the tab has other panes too).
 
 The changed files show as a folder tree (single-child folder chains are one
 row); in a view 900px wide or more the list is a column beside the diff.
@@ -131,7 +131,7 @@ mod opened as an overlay of itself.
 
 The mod's version is the `version` field in `mods/reviewer/mod.json`, and
 each release is tagged `v<version>` in this repo. Installed copies carry no
-git history, so quote that field when reporting a problem. Version 0.9.1 was
+git history, so quote that field when reporting a problem. Version 0.9.2 was
 last tested on Herdr 0.1.18 (`herdr-app` 0.1.18, `herdr` 0.9.5).
 
 ## Commands and props
