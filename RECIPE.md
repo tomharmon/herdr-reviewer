@@ -41,15 +41,22 @@ fill, `foreground` text at 13px. Top to bottom:
   ellipsis) and the 10px `muted` relative date; its tooltip holds the hash,
   author, date and subject. A click on the row reviews that commit alone
   and closes the list. A click on the checkbox (`toggleCommit`) keeps the
-  list open and reviews a run of commits: ticking one outside the run
-  widens it to reach it, ticking the commits between too (a run is always
-  unbroken, as in a pull request's commit range); unticking an end shrinks
-  it, unticking one inside keeps the newer part, and unticking the only one
-  goes back to the default scope. A run is the commit scope with `sha`
-  "<oldest>..<newest>" (so drafts, reviewed marks and the remembered scope
-  are per run), diffed from the oldest's parent to the newest; the scope
-  box reads "N commits" and the agent is told "commits a..b (N commits)
-  together, against the parent of the first". Hidden for a repo
+  list open and toggles that commit independently — any arbitrary
+  (contiguous or non-contiguous) set of commits can be checked; unticking
+  the last checked commit goes back to the default scope. Selected commits
+  are stored oldest-first as comma-separated full SHAs in the commit scope
+  (`commit:<sha1,sha2,...>`, while legacy `<oldest>..<newest>` remembered
+  scopes are expanded on load). Consecutive first-parent commits collapse
+  into contiguous runs (`parent..tip`); when a selection spans multiple
+  non-contiguous runs, each file is diffed cleanly without unselected
+  commits (`planMultiRuns`): a file touched by one run diffs that run, a
+  file touched by multiple runs with no unselected edit in between (verified
+  via `git diff --raw --no-abbrev` blob hashes) diffs cleanly across the
+  combined range (and cancels out if net unchanged), and a file also edited
+  by an unselected commit in between shows each selected run's hunks under
+  a commit divider row. The scope box reads "N commits" and the agent is
+  told either "commits a..b (N commits) together, against the parent of the
+  first" (contiguous) or "N selected commits (a, b, …)" (non-contiguous). Hidden for a repo
   without a commit. Then on the right `+added` in `ansi2` and `−deleted`
   in `ansi1` at 11px. With draft comments: a `dim` "Discard" link and a **Submit review
   · N** button (24px tall, 10px side padding, 6px corners, 12px medium,
@@ -181,10 +188,18 @@ fill, `foreground` text at 13px. Top to bottom:
   whose stat changed but whose content did not, and is skipped. Clicked
   actions such as commit run without them. Switching scope closes the
   comment box and reloads.
-  **Each scope has its own draft comments**: switching swaps the set shown
-  (the badge, the inline cards and the file bubbles follow), the other
-  scopes' drafts stay saved, and Submit and Discard act on the shown
-  scope's set only; every picked commit is a scope of its own.
+  **Draft comments are repo-wide across every diff view**: switching scopes
+  (between individual commits, non-contiguous commit sets, vs main, Last
+  commit, or Uncommitted) never hides or loses comments. Comments whose
+  lines exist in the current diff anchor inline (`anchorComment`, matching
+  exact kind/line/text first, then same line with changed diff kind, then
+  shifted lines); comments on a file in the current diff whose lines aren't
+  present in this view appear as detached cards (with their origin scope
+  tag and saved code snippet preview) at the top of that file; comments on
+  files outside the current diff appear in a "Comments from other views"
+  section at the bottom of the diff and file list so every comment stays
+  visible, foldable, editable, deletable, and included in Submit review.
+  Reviewed marks (`reviewer.viewed`) stay per scope.
   `reviewer.scope` cycles Uncommitted, Last commit and vs main (those the
   repo offers); from a picked commit it goes to Uncommitted.
 - The first changed file's diff opens by itself; clicking a file opens it,
@@ -280,13 +295,15 @@ fill, `foreground` text at 13px. Top to bottom:
   and lines, Save (or cmd/ctrl-enter) replaces it, Esc or Cancel leaves it as
   it was, and holding the trash removes it.
 - Drafts survive a reload of the mod and a restart: they are kept in
-  shared state `reviewer.drafts` per repo, machine and scope (key
-  `<machine>:<root>:<scope>`, the scope being `work`, `last`, `branch` or
-  `commit:<full hash>`; drafts saved under the older `<machine>:<root>`
-  key are moved to the Uncommitted scope on first load), anchored to their
-  lines by kind, number and text. A comment whose lines left the
-  diff (edited again on disk) stays in the draft and is sent with the two
-  lines it remembers, but isn't drawn inline until the lines are back.
+  shared state `reviewer.drafts` per repo and machine (key
+  `<machine>:<root>`, shared across all scopes; any legacy per-scope
+  `<machine>:<root>:<scope>` buckets are automatically migrated and merged
+  on load), anchored to their lines by `anchorComment` (kind/number/text
+  with fallback for changed diff kind or shifted line numbers). Each
+  comment records its `lines`, `span`, `scopeId`, and `scopeLabel`; when
+  its lines or file are absent from the current view it renders as a
+  detached card (showing its saved snippet and origin scope) and stays in
+  the review for Submit.
 - **Submit review · N** builds one message and hands it to the send
   dialog headed "Submit review", titled "N comments". The format follows herdr-reviewr
   (github.com/persiyanov/herdr-reviewr): no headings or markdown. It

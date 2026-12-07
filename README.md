@@ -36,12 +36,15 @@ Cmd-Enter saves, Esc cancels.
 Saved comments are cards under their lines. Each has a fold toggle, a
 pencil to edit, and a red trash can you hold to delete. Files with draft
 comments show a count in the file tree; click it to jump to the first one.
-Drafts survive restarts, and each scope keeps its own set.
+Drafts survive restarts and stay with you across every diff view: comments
+made on individual commits stay anchored (or appear under *Comments from
+other views* when their file or lines aren't in the shown diff) when you
+switch commits or switch back to *vs main* or *Uncommitted*.
 
 **Choose what to review.** *Uncommitted* (working tree against `HEAD`),
 *Last commit*, *vs main* (everything since the branch left its base), or
-commits from the list. Tick several commits to review them together; ticking
-two also ticks the ones between, like a pull request's commit range.
+any combination of commits from the list. Tick whichever commits you want
+to review together — they don't have to be consecutive.
 
 ![Scope picker](screenshots/scope-picker.png)
 
@@ -109,9 +112,9 @@ None are bound by default; bind the ones you want in `keys.json`.
 
 | Command | Does |
 |---|---|
-| `reviewer.submit` | Submit the shown scope's draft comments |
+| `reviewer.submit` | Submit the repo's draft comments |
 | `reviewer.ask` | Ask the agent about the whole open diff |
-| `reviewer.clear` | Discard the shown scope's drafts |
+| `reviewer.clear` | Discard the repo's drafts |
 | `reviewer.scope` | Cycle Uncommitted, Last commit and vs main |
 | `reviewer.full` | Show or fold the unchanged lines of the file in view |
 | `reviewer.split` | Switch between the unified and the split view |
@@ -146,7 +149,7 @@ waits up to 30 seconds for Reviewer to show that repo, then is dropped. A
 
 The version is the `version` field in `mods/reviewer/mod.json`; each release
 is tagged `v<version>`. Quote that field when reporting a problem. Version
-0.13.2 was tested on Herdr 0.1.20 (`herdr-app` 0.1.20, `herdr` 0.9.5).
+0.14.0 was tested on Herdr 0.1.20 (`herdr-app` 0.1.20).
 
 `RECIPE.md` is the full brief this mod was built from: an agent with an
 empty folder can rebuild it from there.

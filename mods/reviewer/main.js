@@ -32,8 +32,8 @@
 // is dropped unread, so a stale one never fires when the repo gets focus later.
 // The header's scope picker chooses what is reviewed: the uncommitted
 // changes, the last commit plus them, everything on the branch since it
-// left its base (the pull-request view), or any one commit from the log on
-// its own; "reviewer.scope" cycles the first three.
+// left its base (the pull-request view), or any commit(s) from the log
+// (including non-contiguous selections); "reviewer.scope" cycles the first three.
 // Props: { palette: "one-dark-pro" | "theme" | "dark-plus" (default: one-dark-pro),
 //          font_size: px (default: the terminal's font size minus one),
 //          base: the branch reviews are against (default: origin/HEAD, else main, else master) }.
@@ -58,9 +58,10 @@ const claimed = new Set();
 const hasBlock = (node) => node?.content?.mod === "reviewer" || (node?.children ?? []).some(hasBlock);
 const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
 const NONE = "#00000000", SENT = "reviewer.sent", DRAFTS = "reviewer.drafts", SCOPE = "reviewer.scope", LAST = "reviewer.last", VIEWED = "reviewer.viewed", SIDE = "reviewer.side";
-// The review scopes, in picker order; "commit" (one picked commit vs its
-// parent) is chosen from the log, not cycled. A scope's id is its name, or
-// "commit:<sha>" for a picked commit: the id keys the remembered scope and the drafts.
+// The review scopes, in picker order; "commit" (any picked commit or set of
+// commits vs their parents) is chosen from the log, not cycled. A scope's id is
+// its name, or "commit:<sha[,sha...]>" for picked commit(s): the id keys the
+// remembered scope and viewed marks; drafts are shared repo-wide across scopes.
 const SCOPES = ["work", "last", "branch"];
 const LOG_SIZE = 100;
 // From this width the file list is a column beside the diff, not a strip above it.
@@ -94,13 +95,16 @@ const codeSize = () => Number(props()?.font_size) || Math.max(9, (Number(setting
 const rowOf = (size) => Math.round(size * 1.8);
 const charOf = (size) => size * 0.62;
 
-// A row's identity across reloads: its kind, number and text.
-const desc = (r) => ({ kind: r.kind, number: r.number ?? null, text: r.text });
+// A row's identity across reloads: its kind, number, old number and text.
+const desc = (r) => ({ kind: r.kind, number: r.number ?? null, old: r.old ?? null, text: r.text });
 const descKey = (d) => `${d.kind}|${d.number}|${d.text}`;
+const ZERO_OID = /^0+$/;
 
 // Numbers each diff line once and tokenizes it, so a frame only draws the rows on screen.
 // A line starting with "=" is an unchanged line outside the hunks (filled
 // in by fillGaps): a context row with `gap` set to its run's number and no hunk.
+// A line starting with "\x1f" is a commit separator row when showing non-contiguous commits
+// that both touched the same file across an unselected commit.
 // `number` is the line's number on its own side (the old one for a removed
 // line), `old` its old-side number (none for an added line); the gutter shows
 // both, old then new. The new side (context, added, unchanged) and the removed lines each keep
@@ -108,6 +112,7 @@ const descKey = (d) => `${d.kind}|${d.number}|${d.text}`;
 function diffRows(lines, lang) {
   let old = 1, next = 1, state = null, oldState = null, hunk = -1, gap = -1, inGap = false;
   return lines.map((line, i) => {
+    if (line[0] === "\x1f") { oldState = null; state = null; hunk = -1; inGap = false; const text = line.slice(1); return { kind: "", sep: true, text, hunk: -1, spans: [{ text, cls: "" }], len: text.length }; }
     const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
     if (match) { old = +match[1]; next = +match[2]; oldState = null; hunk = i; inGap = false; return { kind: "@", text: line, hunk: i, spans: [{ text: line, cls: "" }] }; }
     const kind = line[0];
@@ -243,7 +248,7 @@ export default class Changes extends View {
     this.files = []; this.docs = new Map(); this.viewed = {}; this.expanded = new Set(); this.folded = new Set(); this.openDirs = new Set(); this.headAt = new Map(); this.items = []; this.sizes = []; this.diffWidth = 0; this.gutter = 30;
     this.comments = []; this.composer = null; this.drag = null; this.closedComments = new Set(); this.fullFiles = new Set(); this.handle = cx.focus_handle(); this.scroll = VirtualListScrollHandle.new();
     this.fontSize = codeSize(); this.row = rowOf(this.fontSize); this.unfolded = new Set(); this.collapsed = new Set();
-    this.scope = "work"; this.sha = null; this.scopeInfo = null; this.choosingScope = false; this.range = ["HEAD"]; this.log = null;
+    this.scope = "work"; this.sha = null; this.scopeInfo = null; this.choosingScope = false; this.range = ["HEAD"]; this.filePlan = null; this.log = null; this.refreshPending = false;
     this.note = TextareaState.new({ placeholder: "Leave a comment on these lines…", rows: 4 });
     this.note.set_auto_grow(4, 14);
     // Enter is the textarea's own newline; cmd/ctrl-enter (a `secondary` submit) saves. Esc cancels (on_key_down).
@@ -293,22 +298,22 @@ export default class Changes extends View {
   }
 
   refresh(cx) {
-    if (this.loading) return;
+    if (this.loading) { this.refreshPending = true; return; }
     const { cwd, on } = this.location(), context = this.key(), request = shared(OPEN);
     // The request this refresh answers; render never starts another refresh
     // for the same id, so a repo whose git keeps failing is read once, not in a loop.
     this.tried = request?.id ?? this.tried;
     if (context !== this.context) {
       this.context = context; this.root = null; this.log = null; this.files = []; this.open = null; this.comments = []; this.composer = null;
-      this.clearDocs(); this.error = null; this.note_ = null; this.watched = null; this.limited = false;
+      this.filePlan = null; this.clearDocs(); this.error = null; this.note_ = null; this.watched = null; this.limited = false;
     }
     if (!cwd) return;
-    this.loading = true;
+    this.loading = true; this.refreshPending = false;
     cx.spawn(async (cx) => {
       try {
         const top = await exec("git", [...READ, "rev-parse", "--show-toplevel"], { cwd, on });
-        if (this.key() !== context) return;
-        if (top.code !== 0) { this.root = null; this.files = []; this.clearDocs(); this.open = null; this.error = "Not a git repository"; return; }
+        if (this.key() !== context || this.refreshPending) return;
+        if (top.code !== 0) { this.root = null; this.files = []; this.filePlan = null; this.clearDocs(); this.open = null; this.error = "Not a git repository"; return; }
         const root = top.stdout.trim(), git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
         const status = await git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);
         if (status.code !== 0) throw new Error(status.stderr);
@@ -330,31 +335,38 @@ export default class Changes extends View {
         if (scope === "branch" && !info.merge) scope = "work";
         if (scope === "last" && !info.last) scope = "work";
         if (scope === "commit" && !info.commit) { scope = "work"; sha = null; }
+        if (scope === "commit" && info.commit) {
+          // Normalize legacy "a..b" or pruned shas to canonical comma-separated full shas.
+          if (sha !== info.commit.sha) { sha = info.commit.sha; this.remember(SCOPE, `commit:${sha}`, root, on); }
+        }
         if (scope !== "commit") sha = null;
-        // What is diffed: the working tree against one ref, or a picked commit against its parent.
-        const range = scope === "commit" ? [info.commit.parent, info.commit.sha] : [scope === "branch" ? info.merge : scope === "last" ? `${info.last}~1` : "HEAD"];
-        // Files: what differs in the range, plus (for the working tree) untracked files and conflicts from the status.
+        // What is diffed: the working tree against one ref, one contiguous commit run, or multiple non-contiguous runs.
+        const multiRuns = scope === "commit" && info.commit.runs.length > 1 ? info.commit.runs : null;
+        const range = scope === "commit"
+          ? (multiRuns ? multiRuns.flatMap((r) => [r.parent, r.tip]) : [info.commit.runs[0].parent, info.commit.runs[0].tip])
+          : [scope === "branch" ? info.merge : scope === "last" ? `${info.last}~1` : "HEAD"];
+        // Files: what differs in the range(s), plus (for the working tree) untracked files and conflicts from the status.
         const stats = {}, changed = new Map();
-        const results = hasHead ? [await git(["diff", ...range, "--numstat", "-z", "--no-renames"])] : [await git(["diff", "--cached", "--numstat", "-z", "--no-renames"]), await git(["diff", "--numstat", "-z", "--no-renames"])];
-        for (const result of results) {
-          if (result.code !== 0) throw new Error(result.stderr);
-          for (const entry of result.stdout.split("\0")) {
-            const [a, d, ...parts] = entry.split("\t");
-            if (!parts.length) continue;
-            const path = parts.join("\t"), old = stats[path] ?? { add: 0, del: 0 };
-            stats[path] = { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: a === "-" };
+        let filePlan = null;
+        if (multiRuns) {
+          filePlan = await this.planMultiRuns(git, multiRuns, stats, changed);
+        } else {
+          const results = hasHead ? [await git(["diff", ...range, "--numstat", "-z", "--no-renames"])] : [await git(["diff", "--cached", "--numstat", "-z", "--no-renames"]), await git(["diff", "--numstat", "-z", "--no-renames"])];
+          for (const result of results) {
+            if (result.code !== 0) throw new Error(result.stderr);
+            this.parseNumstat(result.stdout, stats);
+          }
+          if (hasHead) {
+            const names = await git(["diff", ...range, "--name-status", "-z", "--no-renames"]);
+            if (names.code !== 0) throw new Error(names.stderr);
+            const parts = names.stdout.split("\0");
+            // With diff.autoRefreshIndex off, a file whose stat changed but whose
+            // content did not (touched, rewritten unchanged) is listed as M here
+            // with no numstat line, until something else refreshes the index.
+            for (let i = 0; i + 1 < parts.length && parts[i]; i += 2) { if (parts[i][0] !== "M" || stats[parts[i + 1]]) changed.set(parts[i + 1], parts[i][0]); }
           }
         }
-        if (hasHead) {
-          const names = await git(["diff", ...range, "--name-status", "-z", "--no-renames"]);
-          if (names.code !== 0) throw new Error(names.stderr);
-          const parts = names.stdout.split("\0");
-          // With diff.autoRefreshIndex off, a file whose stat changed but whose
-          // content did not (touched, rewritten unchanged) is listed as M here
-          // with no numstat line, until something else refreshes the index.
-          for (let i = 0; i + 1 < parts.length && parts[i]; i += 2) { if (parts[i][0] !== "M" || stats[parts[i + 1]]) changed.set(parts[i + 1], parts[i][0]); }
-        }
-        // A picked commit is history: the working tree's state is not part of it.
+        // Picked commits are history: the working tree's state is not part of them.
         const entries = scope === "commit" ? [] : status.stdout.split("\0").filter(Boolean);
         for (const entry of entries) {
           const xy = entry.slice(0, 2), path = entry.slice(3);
@@ -369,12 +381,14 @@ export default class Changes extends View {
           files.push({ path, status: s, fresh, ...stat });
         }
         await this.countUntracked(files, root, on);
-        if (this.key() !== context) return;
+        if (this.key() !== context || this.refreshPending) return;
         if (root !== this.root || scope !== this.scope || sha !== this.sha || range.join(" ") !== this.range.join(" ")) { this.clearDocs(); }
-        const changedSet = root !== this.root || scope !== this.scope || sha !== this.sha;
-        this.root = root; this.on = on; this.hasHead = hasHead; this.scope = scope; this.sha = sha; this.scopeInfo = info; this.range = range;
-        // Each scope keeps its own comments: switching swaps the set, the others stay saved.
-        if (changedSet) { this.root = root; this.on = on; this.scope = scope; this.sha = sha; this.comments = this.loadDrafts(this.scopeId()); this.loadViewed(); this.composer = null; }
+        const changedRepo = root !== this.root || on !== this.on;
+        const changedSet = changedRepo || scope !== this.scope || sha !== this.sha;
+        this.root = root; this.on = on; this.hasHead = hasHead; this.scope = scope; this.sha = sha; this.scopeInfo = info; this.range = range; this.filePlan = filePlan;
+        // Draft comments are shared across every view of the repo so switching views never loses them.
+        this.comments = this.loadDrafts(root, on);
+        if (changedSet) { this.loadViewed(); this.composer = null; }
         this.files = files; this.limited = changed.size > 1000; this.error = null;
         this.watch(root, cx);
         if (requested !== null) {
@@ -395,8 +409,93 @@ export default class Changes extends View {
         await this.loadAll(context, cx);
         if (this.key() === context && this.pendingScroll) { this.scrollToFile(this.pendingScroll); this.pendingScroll = null; }
       } catch (e) { if (this.key() === context) this.error = String(e); }
-      finally { this.loading = false; cx.notify(); }
+      finally {
+        this.loading = false;
+        if (this.refreshPending) { this.refreshPending = false; this.refresh(cx); }
+        cx.notify();
+      }
     });
+  }
+
+  // Parse `git diff --numstat -z` output into `stats[path]`.
+  parseNumstat(stdout, stats) {
+    for (const entry of stdout.split("\0")) {
+      const [a, d, ...parts] = entry.split("\t");
+      if (!parts.length) continue;
+      const path = parts.join("\t"), old = stats[path] ?? { add: 0, del: 0, binary: false };
+      stats[path] = { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: old.binary || a === "-" };
+    }
+  }
+
+  // Plan how to diff each file across multiple non-contiguous commit runs:
+  // - "single": touched by only one run -> diff that run directly.
+  // - "combined": touched by multiple runs with no unselected commit editing the file in between
+  //   (verified by comparing newBlob of each run to oldBlob of the next) -> one clean combined diff.
+  // - "parts": touched by multiple runs AND an unselected commit also modified the file in between ->
+  //   show each selected run's hunks with a commit separator so unselected changes are never mixed in.
+  async planMultiRuns(git, runs, stats, changed) {
+    const perRun = await Promise.all(runs.map(async (run) => {
+      const [rawRes, numRes] = await Promise.all([
+        git(["diff", run.parent, run.tip, "--raw", "--no-abbrev", "-z", "--no-renames"]),
+        git(["diff", run.parent, run.tip, "--numstat", "-z", "--no-renames"]),
+      ]);
+      if (rawRes.code !== 0) throw new Error(rawRes.stderr);
+      if (numRes.code !== 0) throw new Error(numRes.stderr);
+      const runStats = {};
+      this.parseNumstat(numRes.stdout, runStats);
+      const entries = [];
+      const parts = rawRes.stdout.split("\0");
+      for (let i = 0; i + 1 < parts.length && parts[i]; i += 2) {
+        const meta = parts[i].slice(1).split(" "), path = parts[i + 1];
+        if (meta.length < 5) continue;
+        const [, , oldBlob, newBlob, st] = meta;
+        entries.push({ path, oldBlob, newBlob, status: st[0], stat: runStats[path] ?? { add: 0, del: 0, binary: false } });
+      }
+      return entries;
+    }));
+    const touches = new Map();
+    perRun.forEach((entries, ri) => {
+      for (const e of entries) (touches.get(e.path) ?? touches.set(e.path, []).get(e.path)).push({ ...e, ri, run: runs[ri] });
+    });
+    const plan = new Map(), combinedByRange = new Map();
+    for (const [path, list] of touches) {
+      if (list.length === 1) {
+        const t = list[0];
+        plan.set(path, { mode: "single", range: [t.run.parent, t.run.tip], runIdx: t.ri });
+        changed.set(path, t.status);
+        stats[path] = t.stat;
+        continue;
+      }
+      const chainClean = list.every((t, idx) => idx === 0 || list[idx - 1].newBlob === t.oldBlob);
+      const first = list[0], last = list[list.length - 1];
+      if (chainClean) {
+        // Added then deleted (or changed and reverted back to the exact same blob) across selected runs: no net diff.
+        if (first.oldBlob === last.newBlob) continue;
+        const range = [first.run.parent, last.run.tip];
+        const status = ZERO_OID.test(first.oldBlob) ? "A" : ZERO_OID.test(last.newBlob) ? "D" : "M";
+        plan.set(path, { mode: "combined", range });
+        changed.set(path, status);
+        const rk = `${range[0]}:${range[1]}`;
+        (combinedByRange.get(rk) ?? combinedByRange.set(rk, { range, paths: [] }).get(rk)).paths.push(path);
+      } else {
+        const status = ZERO_OID.test(first.oldBlob) && !ZERO_OID.test(last.newBlob) ? "A" : ZERO_OID.test(last.newBlob) ? "D" : "M";
+        plan.set(path, { mode: "parts", parts: list.map((t) => ({ runIdx: t.ri, run: t.run, status: t.status, binary: t.stat.binary })) });
+        changed.set(path, status);
+        stats[path] = {
+          add: list.reduce((n, t) => n + t.stat.add, 0),
+          del: list.reduce((n, t) => n + t.stat.del, 0),
+          binary: list.some((t) => t.stat.binary),
+        };
+      }
+    }
+    // Exact numstat for combined files so line totals reflect the net diff rather than a raw sum.
+    await Promise.all([...combinedByRange.values()].map(async ({ range, paths }) => {
+      for (let i = 0; i < paths.length; i += 200) {
+        const r = await git(["diff", ...range, "--numstat", "-z", "--no-renames", "--", ...paths.slice(i, i + 200)]);
+        if (r.code === 0) this.parseNumstat(r.stdout, stats);
+      }
+    }));
+    return plan;
   }
 
   // Untracked files have no numstat line: count their lines with one
@@ -531,21 +630,53 @@ export default class Changes extends View {
   repoKey(root = this.root, on = this.on) { return `${on ?? ""}:${root}`; }
   remember(name, value, root = this.root, on = this.on) { setShared(name, { ...(shared(name) ?? {}), [this.repoKey(root, on)]: value }); }
 
-  // The shown scope's id: its name, or "commit:<sha>" for a picked commit.
+  // The shown scope's id: its name, or "commit:<sha[,sha...]>" for picked commit(s).
   scopeId(scope = this.scope, sha = this.sha) { return scope === "commit" ? `commit:${sha}` : scope; }
-  // The draft comments of one scope (by id) of the shown repo. Drafts saved before
-  // scopes existed (keyed by repo alone) were all on the uncommitted changes.
-  draftKey(id = this.scopeId()) { return `${this.on ?? ""}:${this.root}:${id}`; }
-  loadDrafts(id) {
-    const drafts = { ...(shared(DRAFTS) ?? {}) }, old = `${this.on ?? ""}:${this.root}`;
-    if (drafts[old]) { drafts[`${old}:work`] = [...(drafts[`${old}:work`] ?? []), ...drafts[old]]; delete drafts[old]; setShared(DRAFTS, drafts); }
-    return drafts[this.draftKey(id)] ?? [];
+  // Draft comments are kept per repo (and machine), shared across every view/scope so comments
+  // made on individual commits or any diff view are never lost when switching views.
+  draftKey(root = this.root, on = this.on) { return `${on ?? ""}:${root}`; }
+  legacyScopeLabel(scopeId) {
+    if (scopeId === "work") return "Uncommitted";
+    if (scopeId === "last") return "Last commit";
+    if (scopeId === "branch") return "vs base";
+    if (scopeId?.startsWith("commit:")) {
+      const rest = scopeId.slice(7);
+      if (rest.includes(",")) return `${rest.split(",").filter(Boolean).length} commits`;
+      if (rest.includes("..")) { const [a, b] = rest.split(".."); return `Commits ${a.slice(0, 7)}..${b.slice(0, 7)}`; }
+      return `Commit ${rest.slice(0, 7)}`;
+    }
+    return null;
+  }
+  loadDrafts(root = this.root, on = this.on) {
+    if (!root) return [];
+    const drafts = { ...(shared(DRAFTS) ?? {}) }, base = this.draftKey(root, on), prefix = `${base}:`;
+    const merged = Array.isArray(drafts[base]) ? [...drafts[base]] : [];
+    const seen = new Set(merged.map((c) => c?.id));
+    let migrated = false;
+    // Migrate any legacy per-scope draft buckets (<on>:<root>:work|last|branch|commit:...) into the repo bucket.
+    for (const k of Object.keys(drafts)) {
+      if (k.startsWith(prefix) && /^(work|last|branch|commit:)/.test(k.slice(prefix.length))) {
+        const legacyScope = k.slice(prefix.length);
+        for (const c of drafts[k] ?? []) {
+          if (!c || seen.has(c.id)) continue;
+          seen.add(c.id);
+          merged.push(c.scopeId ? c : { ...c, scopeId: legacyScope, scopeLabel: this.legacyScopeLabel(legacyScope) });
+        }
+        delete drafts[k];
+        migrated = true;
+      }
+    }
+    if (migrated) {
+      if (merged.length) drafts[base] = merged; else delete drafts[base];
+      setShared(DRAFTS, drafts);
+    }
+    return merged;
   }
 
   // What this repo can be reviewed against: its branch, the base branch
   // (props.base, else origin/HEAD, else main, else master), the merge
   // base with it (null when on the base itself), HEAD's short hash
-  // when it has a parent, and the picked commit `sha` (null when it is gone).
+  // when it has a parent, and the picked commit(s) `sha` (null when gone).
   async scopes(git, sha) {
     const out = async (args) => { const r = await git(args); return r.code === 0 ? r.stdout.trim() : null; };
     const branch = await out(["rev-parse", "--abbrev-ref", "HEAD"]);
@@ -565,63 +696,144 @@ export default class Changes extends View {
     const subject = last ? await out(["log", "-1", "--format=%s"]) : null;
     let commit = null;
     if (sha) {
-      // One commit, or a run of them as "oldest..newest" (checked in the picker): diffed from the oldest's parent to the newest.
-      const [first, lastSha] = sha.includes("..") ? sha.split("..") : [sha, sha];
-      const one = async (ref) => { const f = await out(["log", "-1", "--format=%H%x1f%h%x1f%s", `${ref}^{commit}`, "--"]); return f ? f.split("\x1f") : null; };
-      const a = await one(first), b = first === lastSha ? a : await one(lastSha);
-      if (a && b) {
+      // One commit, a comma-separated list of arbitrary commits (oldest first), or a legacy "oldest..newest" range.
+      let rawShas;
+      if (sha.includes("..")) {
+        const [first, lastSha] = sha.split("..");
+        const firstFull = await out(["rev-parse", "--verify", "-q", `${first}^{commit}`]);
+        const lastFull = await out(["rev-parse", "--verify", "-q", `${lastSha}^{commit}`]);
+        if (firstFull && lastFull) {
+          const firstParent = await out(["rev-parse", "--verify", "-q", `${firstFull}~1`]);
+          const revList = await out(["rev-list", "--first-parent", "--reverse", firstParent ? `${firstParent}..${lastFull}` : lastFull]);
+          rawShas = revList ? revList.split("\n").filter(Boolean) : [firstFull, lastFull];
+          if (!firstParent && rawShas.includes(firstFull)) rawShas = rawShas.slice(rawShas.indexOf(firstFull));
+        } else rawShas = [];
+      } else {
+        rawShas = [...new Set(sha.split(",").filter(Boolean))];
+      }
+      const resolved = await Promise.all(rawShas.map(async (ref) => {
+        const f = await out(["log", "-1", "--format=%H%x1f%h%x1f%P%x1f%s", `${ref}^{commit}`, "--"]);
+        if (!f) return null;
+        const [full, short, parents, subj] = f.split("\x1f");
+        return { sha: full, short, firstParent: parents ? parents.split(" ")[0] : null, subject: subj };
+      }));
+      let emptyHash = null;
+      const commits = [];
+      for (const item of resolved) {
+        if (!item || commits.some((c) => c.sha === item.sha)) continue;
         // A root commit is diffed against the empty tree.
-        const parent = (await out(["rev-parse", "--verify", "-q", `${a[0]}~1`])) ?? (await out(["hash-object", "-t", "tree", "/dev/null"]));
-        const count = a[0] === b[0] ? 1 : Number(await out(["rev-list", "--count", "--first-parent", `${a[0]}~1..${b[0]}`]) ?? 0) || 2;
-        if (parent) commit = a[0] === b[0] ? { sha: b[0], short: b[1], subject: b[2], parent, count: 1 } : { sha: b[0], first: a[0], short: `${a[1]}..${b[1]}`, subject: null, parent, count };
+        const parent = item.firstParent || (emptyHash ??= await out(["hash-object", "-t", "tree", "/dev/null"]));
+        if (parent) commits.push({ sha: item.sha, short: item.short, parent, subject: item.subject });
+      }
+      if (commits.length) {
+        // Group consecutive first-parent commits into maximal contiguous runs; non-adjacent commits become separate runs.
+        const runs = [];
+        for (const c of commits) {
+          const prev = runs[runs.length - 1];
+          if (prev && c.parent === prev.tip) {
+            prev.tip = c.sha;
+            prev.commits.push(c);
+            prev.short = `${prev.commits[0].short}..${c.short}`;
+          } else {
+            runs.push({ parent: c.parent, tip: c.sha, commits: [c], short: c.short });
+          }
+        }
+        const count = commits.length, single = count === 1, contiguous = runs.length === 1;
+        commit = {
+          sha: commits.map((c) => c.sha).join(","),
+          commits,
+          runs,
+          count,
+          contiguous,
+          short: single ? commits[0].short : contiguous ? runs[0].short : commits.map((c) => c.short).join(", "),
+          subject: single ? commits[0].subject : null,
+          parent: runs[0].parent,
+          tip: runs[runs.length - 1].tip,
+        };
       }
     }
     return { branch, base, baseRef, merge, last, subject, commit };
   }
 
+  // The selected commit SHAs (oldest first) when in commit scope.
+  selectedShas() {
+    if (this.scope !== "commit" || !this.sha) return [];
+    if (this.sha.includes("..")) {
+      if (this.scopeInfo?.commit?.commits?.length) return this.scopeInfo.commit.commits.map((c) => c.sha);
+      if (this.log) {
+        const [first, last] = this.sha.split("..");
+        const at = (s) => this.log.findIndex((c) => c.sha === s || c.sha.startsWith(s));
+        const lo = at(last), hi = at(first);
+        if (lo >= 0 && hi >= 0) {
+          const out = [];
+          for (let i = Math.max(lo, hi); i >= Math.min(lo, hi); i--) out.push(this.log[i].sha);
+          return out;
+        }
+      }
+      return [];
+    }
+    return this.sha.split(",").filter(Boolean);
+  }
   // The scope's name for the header and the submit message.
   scopeLabel(scope = this.scope) {
     const i = this.scopeInfo ?? {};
-    return scope === "branch" ? `vs ${i.baseRef ?? i.base}` : scope === "last" ? "Last commit" : scope === "commit" ? (i.commit?.count > 1 ? `${i.commit.count} commits` : `Commit ${i.commit?.short ?? ""}`) : "Uncommitted";
+    if (scope === "branch") return `vs ${i.baseRef ?? i.base}`;
+    if (scope === "last") return "Last commit";
+    if (scope === "commit") {
+      if (i.commit && i.commit.sha === this.sha) return i.commit.count > 1 ? `${i.commit.count} commits` : `Commit ${i.commit.short ?? ""}`;
+      const list = this.selectedShas();
+      if (list.length > 1) return `${list.length} commits`;
+      if (list.length === 1) return `Commit ${list[0].slice(0, 7)}`;
+      return i.commit?.count > 1 ? `${i.commit.count} commits` : `Commit ${i.commit?.short ?? ""}`;
+    }
+    return "Uncommitted";
   }
   scopeWords() {
     const i = this.scopeInfo ?? {};
     return this.scope === "branch" ? `all changes on branch ${i.branch} since it left ${i.baseRef ?? i.base} (merge base ${(i.merge ?? "").slice(0, 7)}), committed or not`
       : this.scope === "last" ? `the last commit (${i.last}${i.subject ? `, "${i.subject}"` : ""}) plus the uncommitted changes`
-      : this.scope === "commit" && i.commit?.count > 1 ? `commits ${i.commit.short} (${i.commit.count} commits) together, against the parent of the first`
+      : this.scope === "commit" && i.commit?.count > 1 && i.commit?.contiguous ? `commits ${i.commit.short} (${i.commit.count} commits) together, against the parent of the first`
+      : this.scope === "commit" && i.commit?.count > 1 ? `${i.commit.count} selected commits (${i.commit.short})`
       : this.scope === "commit" ? `commit ${i.commit?.short}${i.commit?.subject ? ` ("${i.commit.subject}")` : ""} on its own, against its parent`
       : "uncommitted changes";
   }
-  // `sha`: the commit, or "oldest..newest" for a run of them, for the "commit" scope.
+  // `sha`: a commit hash, or comma-separated commit hashes (oldest first), for the "commit" scope.
   // `keepOpen`: leave the picker open (a commit's checkbox was ticked).
   setScope(scope, cx, sha = null, keepOpen = false) {
     const id = this.scopeId(scope, sha);
     if (!this.root || id === this.scopeId()) { if (!keepOpen) this.choosingScope = false; cx.notify(); return; }
     this.remember(SCOPE, id);
-    this.scope = scope; this.sha = sha; this.choosingScope = keepOpen; this.composer = null; this.clearDocs();
-    this.comments = this.loadDrafts(id); this.loadViewed(); this.rebuild();
+    this.scope = scope; this.sha = sha; this.choosingScope = keepOpen; this.composer = null; this.filePlan = null; this.clearDocs();
+    this.comments = this.loadDrafts(); this.loadViewed(); this.rebuild();
     this.refresh(cx); cx.notify();
   }
-  // The picker's commits checked now: the shown run's indexes in the log (0 the newest), or null.
-  checkedRun() {
-    if (this.scope !== "commit" || !this.sha || !this.log) return null;
-    const [first, last] = this.sha.includes("..") ? this.sha.split("..") : [this.sha, this.sha];
-    const at = (s) => this.log.findIndex((c) => c.sha === s || c.sha.startsWith(s));
-    const lo = at(last), hi = at(first);
-    return lo < 0 || hi < 0 ? null : [Math.min(lo, hi), Math.max(lo, hi)];
+  // Whether commit `sha` is currently checked in the picker.
+  isCommitChecked(sha, selected = this.selectedShas()) {
+    return selected.some((s) => sha === s || sha.startsWith(s));
   }
-  // A commit's checkbox: checking one outside the run widens the run to reach it (the commits
-  // between are checked too, as in a pull request's commit range); unchecking an end shrinks it,
-  // unchecking one inside keeps the newer part, and unchecking the only one goes back to the default scope.
-  toggleCommit(k, cx) {
-    const run = this.checkedRun();
-    let lo, hi;
-    if (!run) { lo = hi = k; }
-    else if (k < run[0] || k > run[1]) { lo = Math.min(run[0], k); hi = Math.max(run[1], k); }
-    else if (run[0] === run[1]) { this.setScope(this.scopeInfo?.merge ? "branch" : "work", cx, null, true); return; }
-    else if (k === run[0]) { lo = k + 1; hi = run[1]; }
-    else { lo = run[0]; hi = k - 1; }
-    this.setScope("commit", cx, lo === hi ? this.log[lo].sha : `${this.log[hi].sha}..${this.log[lo].sha}`, true);
+  // A commit's checkbox: toggle that commit independently (arbitrary non-contiguous sets allowed).
+  // Unchecking the last selected commit goes back to the default scope.
+  toggleCommit(sha, cx) {
+    const cur = this.selectedShas();
+    const matched = cur.filter((s) => sha === s || sha.startsWith(s));
+    let next;
+    if (matched.length) {
+      next = cur.filter((s) => !(sha === s || sha.startsWith(s)));
+      if (!next.length) { this.setScope(this.scopeInfo?.merge ? "branch" : "work", cx, null, true); return; }
+    } else {
+      next = [...cur, sha];
+    }
+    // Keep commits ordered oldest-to-newest (matching log order reversed; any commit outside the log stays first).
+    if (this.log) {
+      const logShas = new Set(this.log.map((c) => c.sha));
+      const outside = next.filter((s) => !this.log.some((c) => c.sha === s || c.sha.startsWith(s)));
+      const inside = [];
+      for (let i = this.log.length - 1; i >= 0; i--) {
+        if (this.isCommitChecked(this.log[i].sha, next)) inside.push(this.log[i].sha);
+      }
+      next = [...outside, ...inside.filter((s) => logShas.has(s))];
+    }
+    this.setScope("commit", cx, next.join(","), true);
   }
   // From a picked commit, the next scope is Uncommitted.
   cycleScope(cx) {
@@ -642,24 +854,50 @@ export default class Changes extends View {
     });
   }
 
-  // Every changed file's diff, in tree order: one `git diff` for the tracked ones, the files read for the rest.
+  // Every changed file's diff, in tree order: one `git diff` per run/range for tracked files, files read for the rest.
   async loadAll(context, cx) {
-    const root = this.root, on = this.on, files = this.ordered().slice(0, MAX_DOCS);
+    const root = this.root, on = this.on, files = this.ordered().slice(0, MAX_DOCS), plan = this.filePlan, range = this.range;
+    const runChunks = new Map(), combinedChunks = new Map();
     let chunks = new Map();
     if (this.hasHead && files.length) {
-      const r = await exec("git", [...READ, "-c", "core.quotepath=off", "diff", ...this.range, "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--"], { cwd: root, on }).catch(() => null);
-      if (r?.code === 0) chunks = splitDiff(r.stdout);
+      if (plan) {
+        const runs = this.scopeInfo?.commit?.runs ?? [];
+        await Promise.all(runs.map(async (run, ri) => {
+          const r = await exec("git", [...READ, "-c", "core.quotepath=off", "diff", run.parent, run.tip, "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--"], { cwd: root, on }).catch(() => null);
+          if (r?.code === 0) runChunks.set(ri, splitDiff(r.stdout));
+        }));
+        const byRange = new Map();
+        for (const f of files) {
+          const p = plan.get(f.path);
+          if (p?.mode === "combined") {
+            const k = `${p.range[0]}:${p.range[1]}`;
+            (byRange.get(k) ?? byRange.set(k, { range: p.range, paths: [] }).get(k)).paths.push(f.path);
+          }
+        }
+        await Promise.all([...byRange.values()].map(async ({ range: rRange, paths }) => {
+          for (let i = 0; i < paths.length; i += 200) {
+            const r = await exec("git", [...READ, "-c", "core.quotepath=off", "diff", ...rRange, "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--", ...paths.slice(i, i + 200)], { cwd: root, on }).catch(() => null);
+            if (r?.code === 0) for (const [k, v] of splitDiff(r.stdout)) combinedChunks.set(k, v);
+          }
+        }));
+      } else {
+        const r = await exec("git", [...READ, "-c", "core.quotepath=off", "diff", ...range, "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--"], { cwd: root, on }).catch(() => null);
+        if (r?.code === 0) chunks = splitDiff(r.stdout);
+      }
     }
     for (const file of files) {
-      if (this.key() !== context || root !== this.root) return;
-      try { await this.loadDoc(file, chunks.get(file.path), context); }
-      catch { if (this.key() === context) this.setDoc(file.path, ["Cannot preview this diff (too large or unreadable)"], "error"); }
+      if (this.key() !== context || root !== this.root || this.filePlan !== plan || this.range !== range) return;
+      const p = plan?.get(file.path);
+      const chunk = p ? (p.mode === "single" ? runChunks.get(p.runIdx)?.get(file.path) : p.mode === "combined" ? combinedChunks.get(file.path) : runChunks) : chunks.get(file.path);
+      try { await this.loadDoc(file, chunk, context); }
+      catch { if (this.key() === context && this.range === range) this.setDoc(file.path, ["Cannot preview this diff (too large or unreadable)"], "error"); }
       cx.notify();
     }
   }
   // One file's diff lines (`chunk`: its part of the whole diff, when there is one) into its doc; unchanged since the last read: left alone.
   async loadDoc(file, chunk, context) {
-    const path = file.path, root = this.root, on = this.on;
+    const path = file.path, root = this.root, on = this.on, plan = this.filePlan, curRange = this.range;
+    const p = plan?.get(path);
     let lines, raw;
     if (file.fresh || (!this.hasHead && file.status === "A")) {
       const text = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
@@ -670,8 +908,29 @@ export default class Changes extends View {
         if (this.docs.get(path)?.raw === raw) return;
         lines = [`@@ -0,0 +1,${file.add} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500).map(l => `+${l}`)];
       }
+    } else if (p?.mode === "parts") {
+      const runChunks = chunk instanceof Map ? chunk : null;
+      lines = [];
+      const rawParts = [];
+      for (const part of p.parts) {
+        let all = runChunks?.get(part.runIdx)?.get(path);
+        if (!all) {
+          const r = await exec("git", [...READ, "diff", part.run.parent, part.run.tip, "--no-ext-diff", "--no-textconv", "--no-color", "--", path], { cwd: root, on });
+          if (r.code !== 0) throw new Error(r.stderr);
+          all = r.stdout.replace(/\n$/, "").split("\n");
+        }
+        rawParts.push(all.join("\n"));
+        const label = part.run.commits.length === 1
+          ? `Commit ${part.run.short}${part.run.commits[0].subject ? ` · ${part.run.commits[0].subject}` : ""}`
+          : `Commits ${part.run.short} (${part.run.commits.length} commits)`;
+        lines.push(`\x1f${label}`);
+        const first = all.findIndex((l) => l.startsWith("@@"));
+        lines.push(...(first < 0 ? [part.binary ? "Binary file changed" : "No text diff available"] : all.slice(first)));
+      }
+      raw = hash(rawParts.join("\n\x1f\n"));
+      if (this.docs.get(path)?.raw === raw) return;
     } else {
-      const range = this.hasHead ? this.range : [];
+      const range = p ? p.range : (this.hasHead ? curRange : []);
       let all;
       if (chunk) all = chunk;
       else {
@@ -693,7 +952,7 @@ export default class Changes extends View {
       }
     }
     if (lines.length > (lines.some((l) => l[0] === "=") ? FILE_LINES + DIFF_LINES : DIFF_LINES)) lines = lines.slice(0, DIFF_LINES);
-    if (this.key() === context && root === this.root) this.setDoc(path, lines.map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line), raw);
+    if (this.key() === context && root === this.root && this.filePlan === plan && this.range === curRange) this.setDoc(path, lines.map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line), raw);
   }
   // A file beyond the loaded ones, opened by a click.
   ensure(path, cx) {
@@ -828,6 +1087,59 @@ export default class Changes extends View {
 
   // Where a row descriptor is in the current diff, or -1.
   at(doc, d) { return d && doc ? (doc.index.get(descKey(d)) ?? -1) : -1; }
+  // Find where comment `c` anchors in diff doc `d`: { from, to } row indexes, or null if those
+  // lines aren't present in this view. Tries exact (kind|number|text), then same line number with
+  // a different diff kind (e.g. '+' in one commit vs ' ' context in another), then shifted lines.
+  anchorComment(d, c) {
+    if (!d || !c || c.whole || !c.from || !c.to) return null;
+    const exactFrom = this.at(d, c.from), exactTo = this.at(d, c.to);
+    if (exactFrom >= 0 && exactTo >= exactFrom) return { from: exactFrom, to: exactTo };
+    const seq = c.lines
+      ? c.lines.split("\n").map((l) => ({ kind: l[0], text: l.slice(1) }))
+      : descKey(c.from) === descKey(c.to)
+        ? [{ kind: c.from.kind, text: c.from.text }]
+        : [{ kind: c.from.kind, text: c.from.text }, { kind: c.to.kind, text: c.to.text }];
+    if (!seq.length) return null;
+    const rows = d.rows;
+    const isCode = (r) => Boolean(r && r.kind && r.kind !== "@");
+    const sameLineNum = (r, ref) => {
+      if (ref.number == null) return false;
+      if (ref.kind === "-") return r.old === ref.number || (r.kind === "-" && r.number === ref.number);
+      return r.number === ref.number && r.kind !== "-";
+    };
+    const matches = [];
+    for (let i = 0; i < rows.length; i++) {
+      if (!isCode(rows[i]) || rows[i].text !== seq[0].text) continue;
+      let j = i, k = 0, kindHits = 0;
+      while (j < rows.length && k < seq.length) {
+        if (!isCode(rows[j])) { j++; continue; }
+        if (rows[j].text !== seq[k].text) break;
+        if (rows[j].kind === seq[k].kind) kindHits++;
+        k++; j++;
+      }
+      if (k === seq.length) {
+        const end = j - 1;
+        const numMatch = sameLineNum(rows[i], c.from) ? 1 : 0;
+        const dist = c.from.number != null && rows[i].number != null ? Math.abs(rows[i].number - c.from.number) : 1e9;
+        matches.push({ from: i, to: end, numMatch, kindHits, dist });
+      }
+    }
+    if (!matches.length) return null;
+    matches.sort((a, b) => (b.numMatch - a.numMatch) || (b.kindHits - a.kindHits) || (a.dist - b.dist));
+    const best = matches[0];
+    if (best.numMatch) return { from: best.from, to: best.to };
+    if (seq.length >= 2) {
+      const meaningful = seq.some((s) => s.text.trim().length >= 4);
+      if (meaningful || matches.length === 1) return { from: best.from, to: best.to };
+      return null;
+    }
+    if (seq[0].text.trim().length >= 8) {
+      if (matches.length === 1) return { from: best.from, to: best.to };
+      const sameKind = matches.filter((m) => m.kindHits === 1);
+      if (sameKind.length === 1) return { from: sameKind[0].from, to: sameKind[0].to };
+    }
+    return null;
+  }
 
   // How much of a fold shows: `top` lines from its start, `bottom` from its
   // end, `hidden` between them. All of it with "Full file", when what is left
@@ -900,42 +1212,59 @@ export default class Changes extends View {
   }
 
   // The list's items: diff rows, with each comment under its last line;
-  // comments on the whole file come first. The open comment box has a
-  // place under its lines (the comment being edited gives up its own). The
-  // hidden middle of a fold is one row in place of its rows.
+  // whole-file and detached comments come first in their file. Comments on files
+  // outside the current diff view are shown in a section at the bottom so no
+  // comment is ever hidden or lost when switching views.
   rebuild() {
     this.builtWrap = this.wrapOn(); this.builtCols = this.cols(); this.builtSplit = this.splitOn(); this.builtHalf = this.halfCols();
-    const target = this.target(), editing = this.composer?.editing ?? null, items = [];
+    const target = this.target(), editing = this.composer?.editing ?? null, items = [], curScopeId = this.scopeId();
     this.headAt = new Map();
-    const mk = (c, path) => { const closed = this.closedComments.has(c.id), wrapped = this.commentLines(c.text); return { key: `c:${c.id}`, kind: "comment", id: c.id, path, text: c.text, wrapped, closed, height: this.commentHeight(wrapped.length, closed) }; };
+    const mk = (c, path, detached = false, rows = null, from = -1, to = -1) => {
+      const closed = this.closedComments.has(c.id), wrapped = this.commentLines(c.text);
+      const snippetLines = detached ? this.commentSnippetLines(c) : [];
+      const spanText = this.commentSpanText(c, rows, from, to);
+      const origin = c.scopeLabel && (detached || (c.scopeId && c.scopeId !== curScopeId)) ? c.scopeLabel : null;
+      return {
+        key: `c:${c.id}`, kind: "comment", id: c.id, path, text: c.text, wrapped, closed,
+        whole: Boolean(c.whole), detached, spanText, origin, snippetLines, from, to,
+        height: this.commentHeight(wrapped.length, closed, snippetLines.length),
+      };
+    };
     // The comment box sits in the list as a gap of its height (`boxH`, measured
     // once drawn) where the comment goes; the box itself is drawn over that gap
     // (a row can't hold a textarea). The comment being edited gives up its place to it.
     const ed = this.composer, editor = (path) => { this.editorAt = items.length; items.push({ key: `e:${path}`, kind: "editor", path, height: this.boxH ?? 160 }); };
     this.editorAt = -1;
+    const inDiff = new Set();
     for (const f of this.ordered()) {
       const path = f.path, d = this.docs.get(path), collapsed = this.collapsedFile(path);
+      inDiff.add(path);
       // A gap closes the file above (a line under its last row) and sets the next one apart.
       if (items.length) items.push({ key: `s:${path}`, kind: "gap", path, height: FILE_GAP });
       this.headAt.set(path, items.length);
       items.push({ key: `h:${path}`, kind: "head", path, f, collapsed, viewed: this.isViewed(path), height: HEAD_H });
       if (collapsed) continue;
       const mine = this.comments.filter((c) => c.path === path);
-      for (const c of mine) if (c.whole && c.id !== editing) items.push({ ...mk(c, path), whole: true, from: -1, to: -1 });
-      // A whole-file comment (or one whose lines are gone) is written at the top of its file.
+      for (const c of mine) if (c.whole && c.id !== editing) items.push(mk(c, path, false));
+      const under = new Map(), keep = new Set();
+      const reach = (from, to) => { for (let j = Math.max(0, from); j <= to; j++) { const g = d.rows[j]?.gap; if (g !== undefined) keep.add(g); } };
+      if (d) {
+        for (const c of mine) {
+          if (c.whole) continue;
+          const anchor = this.anchorComment(d, c);
+          if (anchor) {
+            reach(anchor.from, anchor.to);
+            if (c.id !== editing) (under.get(anchor.to) ?? under.set(anchor.to, []).get(anchor.to)).push(mk(c, path, false, d.rows, anchor.from, anchor.to));
+          } else if (c.id !== editing) {
+            // Commented lines aren't present in this diff view: show the card at the top of the file so it's never lost.
+            items.push(mk(c, path, true));
+          }
+        }
+        if (target?.path === path) reach(target.from, target.to);
+      }
+      // A whole-file comment (or one whose lines aren't in this view) is edited at the top of its file.
       if (ed?.path === path && (ed.whole || !target)) editor(path);
       if (!d) { items.push({ key: `l:${path}`, kind: "note", path, text: "Loading diff…", height: this.row }); continue; }
-      // Folds a comment or the comment box reaches into stay open.
-      const keep = new Set(), reach = (from, to) => { for (let j = Math.max(0, from); j <= to; j++) { const g = d.rows[j]?.gap; if (g !== undefined) keep.add(g); } };
-      for (const c of mine) if (!c.whole) reach(this.at(d, c.from), this.at(d, c.to));
-      if (target?.path === path) reach(target.from, target.to);
-      const under = new Map();
-      for (const c of mine) {
-        if (c.whole || c.id === editing) continue;
-        const from = this.at(d, c.from), to = this.at(d, c.to);
-        if (from < 0 || to < 0 || to < from) continue;
-        (under.get(to) ?? under.set(to, []).get(to)).push({ ...mk(c, path), from, to });
-      }
       const whole = this.full(path), seen = d.gaps.map((_run, g) => this.reveal(d, g, keep, whole));
       // Unified: one item a row. Split: one item a pair (see pairRows), its height the taller side's.
       const split = this.builtSplit, seq = split ? pairRows(d.rows) : d.rows.map((_r, i) => ({ l: i, r: i }));
@@ -966,6 +1295,27 @@ export default class Changes extends View {
         if (target?.path === path && (target.to === e.l || target.to === e.r)) editor(path);
       });
     }
+    // Comments on files that are not part of the currently selected diff view.
+    const otherPaths = [...new Set([
+      ...this.comments.filter((c) => !inDiff.has(c.path)).map((c) => c.path),
+      ...(ed && !inDiff.has(ed.path) ? [ed.path] : []),
+    ])].sort((a, b) => a.localeCompare(b));
+    if (otherPaths.length) {
+      if (items.length) items.push({ key: "s:__other__", kind: "gap", path: null, height: FILE_GAP });
+      const otherCount = this.comments.filter((c) => !inDiff.has(c.path)).length;
+      items.push({ key: "x:__other__", kind: "section", path: null, text: `Comments from other views · ${otherCount}`, height: 30 });
+      for (const path of otherPaths) {
+        if (path !== otherPaths[0]) items.push({ key: `s:o:${path}`, kind: "gap", path, height: 12 });
+        this.headAt.set(path, items.length);
+        const mine = this.comments.filter((c) => c.path === path);
+        items.push({ key: `o:${path}`, kind: "other-head", path, count: mine.length, height: HEAD_H });
+        for (const c of mine) {
+          if (c.id === editing) { editor(path); continue; }
+          items.push(mk(c, path, true));
+        }
+        if (ed?.path === path && !editing) editor(path);
+      }
+    }
     this.items = items; this.sizes = items.map((it) => it.height);
     this.tops = []; let acc = 0;
     for (const h of this.sizes) { this.tops.push(acc); acc += h; }
@@ -977,6 +1327,27 @@ export default class Changes extends View {
   // height: the height worked out is the height drawn, however it wraps.
   commentInset() { return 14; }
   commentLine() { return Math.round(this.fontSize * 1.5); }
+  snippetLine() { return Math.round(this.fontSize * 1.4); }
+  commentSpanText(c, rows = null, from = -1, to = -1) {
+    if (c?.whole) return "whole file";
+    if (rows && from >= 0 && to >= from && rows[from] && rows[to]) {
+      return from === to ? `line ${rows[from].number ?? ""}` : `lines ${rows[from].number}–${rows[to].number}`;
+    }
+    if (c?.span) {
+      const { a, z, removed } = c.span;
+      return `${a === z ? `line ${a}` : `lines ${a}–${z}`}${removed ? " (removed)" : ""}`;
+    }
+    if (c?.from && c?.to) {
+      const a = c.from.number, z = c.to.number, removed = c.from.kind === "-" && c.to.kind === "-";
+      if (a != null && z != null) return `${a === z ? `line ${a}` : `lines ${Math.min(a, z)}–${Math.max(a, z)}`}${removed ? " (removed)" : ""}`;
+    }
+    return "comment";
+  }
+  commentSnippetLines(c) {
+    if (!c || c.whole || !c.lines) return [];
+    const all = c.lines.split("\n");
+    return all.length > 6 ? [...all.slice(0, 5), `… +${all.length - 5} more lines`] : all;
+  }
   // The card's text as the lines it is drawn in. The card is as wide as the
   // diff column, also when unwrapped lines make the diff wider and it scrolls
   // sideways (so its buttons and text stay in view, as the comment box's do),
@@ -986,10 +1357,11 @@ export default class Changes extends View {
     const w = this.diffView() - 2 * this.commentInset() - 2 - 24;
     return wrapText(text || "(empty)", Math.max(20, Math.floor(w / charOf(this.fontSize))));
   }
-  // Card: 1px border, the header strip, and when open a 1px line and `lines` of text with 8px above and 10px below.
-  commentHeight(lines, closed) {
+  // Card: 1px border, the header strip, optional detached code snippet, and when open `lines` of text with 8px above and 10px below.
+  commentHeight(lines, closed, snippetCount = 0) {
     if (closed) return 12 + 2 + CARD_HEAD;
-    return 12 + 2 + CARD_HEAD + 1 + 18 + lines * this.commentLine();
+    const snip = snippetCount ? 13 + snippetCount * this.snippetLine() : 0;
+    return 12 + 2 + CARD_HEAD + 1 + snip + 18 + lines * this.commentLine();
   }
   // The composer's target rows in the current diff, or null (also for a whole-file comment).
   target() {
@@ -999,8 +1371,8 @@ export default class Changes extends View {
     if (!c || c.whole) return null;
     const d = this.docs.get(c.path);
     if (!d) return null;
-    const from = this.at(d, c.from), to = this.at(d, c.to);
-    return from < 0 || to < 0 ? null : { path: c.path, from: Math.min(from, to), to: Math.max(from, to) };
+    const anchor = this.anchorComment(d, c);
+    return anchor ? { path: c.path, from: anchor.from, to: anchor.to } : null;
   }
 
   // The diff row a press at `x` (layout px across a diff `w` wide) is on: in the split view the
@@ -1115,7 +1487,9 @@ export default class Changes extends View {
   editComment(id, cx) {
     const c = this.comments.find((c) => c.id === id);
     if (!c) return;
-    this.composer = c.whole ? { path: c.path, whole: true, editing: id } : { path: c.path, from: c.from, to: c.to, editing: id };
+    this.composer = c.whole
+      ? { path: c.path, whole: true, editing: id, scopeId: c.scopeId, scopeLabel: c.scopeLabel }
+      : { path: c.path, from: c.from, to: c.to, lines: c.lines, span: c.span, scopeId: c.scopeId, scopeLabel: c.scopeLabel, editing: id };
     this.note.set_value(c.text); this.noteText = c.text;
     this.openBox(cx);
   }
@@ -1135,14 +1509,37 @@ export default class Changes extends View {
   addComment(cx) {
     const text = this.note.value().trim(), c = this.composer;
     if (!c || !text) return;
-    const list = this.comments.filter((x) => x.id !== c.editing);
+    const old = c.editing ? this.comments.find((x) => x.id === c.editing) : null;
     const id = c.editing ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     const comment = c.whole ? { id, path: c.path, whole: true, text } : { id, path: c.path, from: c.from, to: c.to, text };
     const t = this.target();
     const d = this.docs.get(c.path);
-    if (t && d) { comment.from = desc(d.rows[t.from]); comment.to = desc(d.rows[t.to]); comment.lines = this.snippet(d.rows.slice(t.from, Math.min(t.to, t.from + 60) + 1)); }
-    else if (c.editing) { const old = this.comments.find((x) => x.id === c.editing); if (old?.lines) comment.lines = old.lines; }
-    list.push(comment);
+    if (t && d && !c.whole) {
+      const slice = d.rows.slice(t.from, Math.min(t.to, t.from + 60) + 1);
+      const codeRows = slice.filter((r) => r.kind && r.kind !== "@");
+      comment.from = desc(d.rows[t.from]);
+      comment.to = desc(d.rows[t.to]);
+      comment.lines = this.snippet(slice);
+      const removed = codeRows.length > 0 && codeRows.every((r) => r.kind === "-");
+      const nums = codeRows.filter((r) => removed || r.kind !== "-").map((r) => r.number).filter((n) => n != null);
+      if (nums.length) comment.span = { a: Math.min(...nums), z: Math.max(...nums), removed };
+      if (old && old.from && old.to && descKey(old.from) === descKey(comment.from) && descKey(old.to) === descKey(comment.to)) {
+        comment.scopeId = old.scopeId ?? this.scopeId();
+        comment.scopeLabel = old.scopeLabel ?? this.scopeLabel();
+      } else {
+        comment.scopeId = this.scopeId();
+        comment.scopeLabel = this.scopeLabel();
+      }
+    } else if (old) {
+      if (old.lines) comment.lines = old.lines;
+      if (old.span) comment.span = old.span;
+      comment.scopeId = old.scopeId ?? this.scopeId();
+      comment.scopeLabel = old.scopeLabel ?? this.scopeLabel();
+    } else {
+      comment.scopeId = this.scopeId();
+      comment.scopeLabel = this.scopeLabel();
+    }
+    const list = old ? this.comments.map((x) => x.id === c.editing ? comment : x) : [...this.comments, comment];
     this.setComments(list);
     this.closeComposer(cx);
   }
@@ -1202,21 +1599,31 @@ export default class Changes extends View {
   // Every comment, with its lines, as one review message.
   submit(cx) {
     if (!this.comments.length || !this.root) return;
-    const list = [...this.comments].sort((a, b) => a.path.localeCompare(b.path) || (a.from?.number ?? -1) - (b.from?.number ?? -1));
+    const numOf = (c) => c.span?.a ?? c.from?.number ?? -1;
+    const list = [...this.comments].sort((a, b) => a.path.localeCompare(b.path) || numOf(a) - numOf(b));
     // The message, after herdr-reviewr: where and what is reviewed, then one block per comment,
     // blocks apart by a blank line. A block is its location ("path:3-7"; old numbers and
-    // "(removed)" when every line is a removed one), the lines with their signs, and the text.
+    // "(removed)" when every line is a removed one; plus the origin scope if commented in another
+    // view and not anchored in the current one), the lines with their signs, and the text.
     // The text's blank lines are dropped, so a blank line only ever starts the next block.
     const text = (t) => t.replace(/\r/g, "").split("\n").map((l) => l.trimEnd()).filter(Boolean).join("\n");
+    const curScopeId = this.scopeId();
     const parts = list.map((c) => {
-      if (c.whole) return `${c.path} (whole file, ${this.describe(c.path)})\n${text(c.text)}`;
-      const d = this.docs.get(c.path), from = d ? this.at(d, c.from) : -1, to = d ? this.at(d, c.to) : -1;
-      const rows = from >= 0 && to >= from ? d.rows.slice(from, to + 1).filter((r) => r.kind && r.kind !== "@") : null;
+      if (c.whole) {
+        const descText = this.files.some((f) => f.path === c.path) ? this.describe(c.path) : (c.scopeLabel && c.scopeId !== curScopeId ? c.scopeLabel : this.describe(c.path));
+        return `${c.path} (whole file, ${descText})\n${text(c.text)}`;
+      }
+      const d = this.docs.get(c.path), anchor = d ? this.anchorComment(d, c) : null;
+      const rows = anchor ? d.rows.slice(anchor.from, anchor.to + 1).filter((r) => r.kind && r.kind !== "@") : null;
       const lines = rows ? this.snippet(rows) : c.lines ?? `${c.from.kind || " "}${c.from.text}${c.to.text !== c.from.text ? `\n${c.to.kind || " "}${c.to.text}` : ""}`;
-      const removed = rows ? rows.every((r) => r.kind === "-") : c.from.kind === "-" && c.to.kind === "-";
-      const nums = rows ? rows.filter((r) => removed || r.kind !== "-").map((r) => r.number) : [c.from.number, c.to.number];
+      const removed = rows ? rows.every((r) => r.kind === "-") : (c.span?.removed ?? (c.from.kind === "-" && c.to.kind === "-"));
+      const nums = rows ? rows.filter((r) => removed || r.kind !== "-").map((r) => r.number) : c.span ? [c.span.a, c.span.z] : [c.from.number, c.to.number];
       const a = Math.min(...nums), z = Math.max(...nums);
-      return `${c.path}:${a === z ? a : `${a}-${z}`}${removed ? " (removed)" : ""}\n${lines}\n${text(c.text)}`;
+      const tags = [];
+      if (removed) tags.push("removed");
+      if (!rows && c.scopeLabel && c.scopeId !== curScopeId) tags.push(c.scopeLabel);
+      const suffix = tags.length ? ` (${tags.join(", ")})` : "";
+      return `${c.path}:${a === z ? a : `${a}-${z}`}${suffix}\n${lines}\n${text(c.text)}`;
     });
     const n = list.length, title = `${n} comment${n > 1 ? "s" : ""}`;
     const context = `Worktree: ${this.root}${this.on ? ` (on ${this.on})` : ""}\nReviewing: ${this.scopeWords()}\n\n${parts.join("\n\n")}`;
@@ -1254,17 +1661,20 @@ export default class Changes extends View {
       { scope: "last", label: "Last commit", hash: i.last, why: "HEAD has no parent", ok: Boolean(i.last) },
       { scope: "branch", label: i.base ? `vs ${i.baseRef ?? i.base}` : "vs base branch", why: i.base ? `on ${i.base} itself` : "no main or master branch", ok: Boolean(i.merge) },
     ];
+    const boxTip = this.scope === "commit" && i.commit?.count > 1
+      ? `Reviewing ${i.commit.count} commits: ${i.commit.short}`
+      : "What is reviewed: the uncommitted changes, the last commit, the whole branch, or any commits";
     const box = h_flex().id("scope-box").h(24).px(8).gap(6).items_center().rounded(6).border_1().border_color(this.choosingScope ? t.accent : t.border).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover))
-      .tooltip("What is reviewed: the uncommitted changes, the last commit, the whole branch, or one commit").child(div().text_size(12).child(this.scopeLabel())).child(svg("mods/reviewer/chevron-down.svg").size(11).text_color(t.dim));
+      .tooltip(boxTip).child(div().text_size(12).child(this.scopeLabel())).child(svg("mods/reviewer/chevron-down.svg").size(11).text_color(t.dim));
     const check = (on) => on ? svg("mods/reviewer/check.svg").size(12).text_color(t.accent) : div().w(12);
     // The recent commits, newest first: a click reviews that commit on its own.
-    // Each commit has a checkbox: tick several to review the run of them together (the picker stays
+    // Each commit has a checkbox: tick any combination of commits to review them together (the picker stays
     // open); a click on the rest of the row reviews that one commit alone.
-    const run = this.checkedRun(), ticked = (k) => Boolean(run) && k >= run[0] && k <= run[1];
-    const commits = (this.log ?? []).map((c, k) =>
+    const selected = this.selectedShas(), ticked = (c) => this.isCommitChecked(c.sha, selected);
+    const commits = (this.log ?? []).map((c) =>
       h_flex().id(`scope-commit-${c.sha}`).px(10).py(5).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.setScope("commit", cx, c.sha)).tooltip(`${c.short} · ${c.author} · ${c.when}\n${c.subject}`)
-        .child(div().id(`scope-tick-${c.sha}`).size(14).flex_none().flex().items_center().justify_center().rounded(3).border_1().border_color(ticked(k) ? t.accent : t.border).bg(ticked(k) ? t.accent + "33" : NONE).text_size(10).text_color(t.accent)
-          .hover((s) => s.border_color(t.accent)).on_click((_e, cx) => { cx.stop_propagation(); this.toggleCommit(k, cx); }).child(ticked(k) ? "✓" : ""))
+        .child(div().id(`scope-tick-${c.sha}`).size(14).flex_none().flex().items_center().justify_center().rounded(3).border_1().border_color(ticked(c) ? t.accent : t.border).bg(ticked(c) ? t.accent + "33" : NONE).text_size(10).text_color(t.accent)
+          .hover((s) => s.border_color(t.accent)).on_click((_e, cx) => { cx.stop_propagation(); this.toggleCommit(c.sha, cx); }).child(ticked(c) ? "✓" : ""))
         .child(div().flex_none().text_size(11).font_family(codeFont()).text_color(t.dim).child(c.short))
         .child(div().flex_1().min_w(0).text_size(12).truncate().child(c.subject))
         .child(div().flex_none().text_size(10).text_color(t.muted).child(c.when)));
@@ -1327,7 +1737,11 @@ export default class Changes extends View {
   box(t, target) {
     const c = this.composer, editing = Boolean(c.editing), held = editing && this.holding?.id === c.editing ? Math.min(1, (Date.now() - this.holding.start) / HOLD_MS) : 0;
     const rows = this.docs.get(c.path)?.rows ?? [];
-    const where = c.whole ? `whole file (${this.describe(c.path)})` : target ? (target.from === target.to ? `line ${rows[target.from].number ?? ""}` : `lines ${rows[target.from].number}–${rows[target.to].number}`) : "those lines are no longer in the diff";
+    const where = c.whole
+      ? `whole file (${this.files.some((f) => f.path === c.path) ? this.describe(c.path) : (c.scopeLabel || this.describe(c.path))})`
+      : target
+        ? (target.from === target.to ? `line ${rows[target.from].number ?? ""}` : `lines ${rows[target.from].number}–${rows[target.to].number}`)
+        : `${this.commentSpanText(c)}${c.scopeLabel ? ` · ${c.scopeLabel}` : " (not in this view)"}`;
     const hint = [c.whole ? "Click a line to comment on lines instead." : "Drag across lines to comment on a range.", "Enter starts a new line, cmd-enter saves, Esc cancels."].join("\n");
     // Every press inside the box stops here: the box is drawn over the list, and a click that
     // fell through to the row underneath would reopen the box the moment Add closed it.
@@ -1390,25 +1804,42 @@ export default class Changes extends View {
     // The comment box's place: empty, the box is drawn over it.
     if (it.kind === "editor") return div().w_full().h(it.height).flex_none();
     if (it.kind === "gap") return div().w_full().h(it.height).flex_none().border_t(1).border_color(t.border);
+    if (it.kind === "section") {
+      return h_flex().w_full().h(it.height).flex_none().px(14).items_center().text_size(11).font_medium().text_color(t.dim).child(it.text);
+    }
+    if (it.kind === "other-head") {
+      const parts = it.path.split("/"), name = parts.pop();
+      return div().w_full().h(HEAD_H).flex_none().bg(t.raised).border_b(1).border_t(1).border_color(t.border).text_size(12)
+        .child(h_flex().when(this.wrapOn(), (e) => e.w_full()).when(!this.wrapOn(), (e) => e.w(this.diffView())).h_full().px(12).gap(8).items_center()
+          .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().min_w(0).truncate().font_medium().child(name)))
+          .child(div().flex_none().text_size(10).text_color(t.dim).child("not in this view"))
+          .child(div().flex_none().text_size(10).text_color(t.accent).child(`${it.count} comment${it.count > 1 ? "s" : ""}`)));
+    }
     if (it.kind === "note") return div().w_full().h(it.height).flex_none().px(16).flex().items_center().text_color(t.dim).text_size(this.fontSize - 1).child(it.text);
     if (it.kind === "comment") {
-      const span = it.whole ? "whole file" : it.from === it.to ? `line ${rows[it.from].number}` : `lines ${rows[it.from].number}–${rows[it.to].number}`;
+      const span = it.spanText ?? (it.whole ? "whole file" : it.from === it.to ? `line ${rows[it.from]?.number ?? ""}` : `lines ${rows[it.from]?.number ?? ""}–${rows[it.to]?.number ?? ""}`);
       // A card: a header strip with the fold toggle (arrows pointing in at a
       // line while open, out from it while folded: not chevrons, which read as × this small), the comment icon and the lines it is on;
-      // under it the text. Folded, the header alone, with the text's first line.
-      const lh = this.commentLine(), text = it.text || "(empty)";
+      // under it an optional code snippet (when detached from the current diff) and the text. Folded, the header alone, with the text's first line.
+      const lh = this.commentLine(), sh = this.snippetLine(), text = it.text || "(empty)";
       // At the top right, a pencil (edit) and a red trash (hold to delete: it fills while held).
       const held = this.holding?.id === it.id ? Math.min(1, (Date.now() - this.holding.start) / HOLD_MS) : 0;
       const icon = (name, color, hover) => div().size(24).flex_none().relative().flex().items_center().justify_center().rounded(5).overflow_hidden().cursor_pointer().text_color(color).hover((s) => s.bg(hover));
       return div().when(this.cardWidth() === null, (e) => e.w_full()).when(this.cardWidth() !== null, (e) => e.w(this.cardWidth())).h(it.height).flex_none().pl(this.commentInset()).pr(this.commentInset()).py(6)
         .child(v_flex().w_full().rounded(6).border_1().border_color(held ? t.ansi1 : t.border).bg(t.surface).overflow_hidden()
           .child(this.cardHead(t, span, it.closed ? "unfold-vertical" : "fold-vertical").when(!it.closed, (e) => e.border_b(1).border_color(t.border))
+            .when(Boolean(it.origin), (e) => e.child(div().flex_none().px(5).py(1).rounded(4).bg(t.border + "66").text_size(10).text_color(t.dim).child(it.origin)))
             .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(it.closed ? text.split("\n")[0] : ""))
             .when(this.holdHint?.id === it.id, (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi1).child("Hold to delete")))
             .child(icon("edit", t.dim, t.hover).child(svg("mods/reviewer/pencil.svg").size(14)))
             .child(icon("trash", t.ansi1, t.ansi1 + "22")
               .when(held > 0, (e) => e.child(div().absolute().left(0).bottom(0).w_full().h(Math.round(24 * held)).bg(t.ansi1 + "55")))
               .child(svg("mods/reviewer/trash.svg").size(14))))
+          .when(!it.closed && it.snippetLines?.length > 0, (e) => e.child(v_flex().px(12).py(6).bg(t.background).border_b(1).border_color(t.border).text_size(this.fontSize - 1)
+            .children(it.snippetLines.map((l) => {
+              const color = l[0] === "+" ? colors.added : l[0] === "-" ? colors.removed : t.dim;
+              return h_flex().h(sh).flex_none().items_center().min_w(0).child(div().min_w(0).truncate().whitespace_nowrap().text_color(color).child(l || " "));
+            }))))
           .when(!it.closed, (e) => e.child(v_flex().px(12).pt(8).pb(10).text_size(this.fontSize).text_color(it.text ? t.foreground : t.dim)
             .children(it.wrapped.map((l) => h_flex().h(lh).flex_none().items_center().whitespace_nowrap().child(l || " "))))));
     }
@@ -1425,7 +1856,10 @@ export default class Changes extends View {
           .child(div().flex_none().child(`${it.hidden} hidden line${it.hidden > 1 ? "s" : ""}`))
           .when(Boolean(it.context), (e) => e.child(div().min_w(0).truncate().text_color(t.muted).child(it.context))));
     }
-    const { kind, number, old, spans } = rows[it.i], i = it.i;
+    const { kind, number, old, spans, sep } = rows[it.i], i = it.i;
+    if (sep) {
+      return h_flex().w_full().h(this.row).flex_none().px(12).items_center().bg(t.raised).border_t(1).border_b(1).border_color(t.border).text_size(this.fontSize - 1).text_color(t.muted).child(div().min_w(0).truncate().child(rows[it.i].text));
+    }
     const on = target && target.path === it.path && i >= target.from && i <= target.to, mark = commented.has(`${it.path}|${i}`);
     if (kind === "@") {
       return h_flex().w_full().h(this.row).flex_none().items_center().cursor_pointer().bg(t.raised).border_l(2).border_color(on ? t.accent : NONE)
@@ -1512,7 +1946,7 @@ export default class Changes extends View {
     const t = theme(), colors = palette(props()?.palette, t), add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
     const target = this.target(), n = this.comments.length;
     const commented = new Set();
-    for (const it of this.items) if (it.kind === "comment") for (let j = it.from; j <= it.to; j++) commented.add(`${it.path}|${j}`);
+    for (const it of this.items) if (it.kind === "comment" && it.from >= 0) for (let j = it.from; j <= it.to; j++) commented.add(`${it.path}|${j}`);
     const wide = this.wideList(), perFile = {};
     for (const c of this.comments) perFile[c.path] = (perFile[c.path] ?? 0) + 1;
     this.perFile = perFile;
@@ -1636,7 +2070,10 @@ export default class Changes extends View {
 
   // The changed files, as a folder tree. `column`: the strip beside the diff in a wide view, else the one above it.
   fileList(t, perFile, column) {
-    const rows = this.treeRows(), shown = rows.length;
+    const rows = this.treeRows();
+    const inDiff = new Set(this.files.map((f) => f.path));
+    const otherFiles = [...new Set(this.comments.filter((c) => !inDiff.has(c.path)).map((c) => c.path))].sort((a, b) => a.localeCompare(b));
+    const shown = rows.length + (otherFiles.length ? otherFiles.length + 1 : 0);
     return v_flex().id("changes-list").flex_none().when(Boolean(column), (e) => e.w(LIST_WIDTH).h_full()).when(column === "right", (e) => e.border_l(1)).when(column === "left", (e) => e.border_r(1)).when(!column, (e) => e.h(Math.min(200, Math.max(44, shown * 28 + 12))).border_b(1))
       .overflow_y_scrollbar().p(6).border_color(t.border).children(rows.map((r) => {
         const indent = 8 + r.depth * 12;
@@ -1661,7 +2098,18 @@ export default class Changes extends View {
             .on_click((_e, cx) => { cx.stop_propagation(); this.firstComment(f.path, cx); })
             .child(String(k)).child(svg("mods/reviewer/comment.svg").size(10))))
           .when(f.add > 0, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${f.add}`))).when(f.del > 0, (e) => e.child(div().text_size(11).text_color(t.ansi1).child(`−${f.del}`)));
-      })).when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(this.error || (this.loading ? "Loading changes…" : !this.root ? "No folder" : this.scope === "work" ? "No uncommitted changes" : "No changes in this scope"))));
+      })).when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(this.error || (this.loading ? "Loading changes…" : !this.root ? "No folder" : this.scope === "work" ? "No uncommitted changes" : "No changes in this scope"))))
+      .when(otherFiles.length > 0, (e) => e
+        .child(div().my(6).mx(4).border_t(1).border_color(t.border))
+        .child(div().px(8).py(3).text_size(10.5).text_color(t.dim).child("Comments from other views"))
+        .children(otherFiles.map((path) => {
+          const parts = path.split("/"), name = parts.pop(), k = perFile[path] ?? 0;
+          return h_flex().id(`other-comment-file-${path}`).h(28).flex_none().px(8).gap(8).items_center().rounded(7).cursor_pointer()
+            .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.firstComment(path, cx))
+            .child(h_flex().flex_1().min_w(0).child(div().text_color(t.dim).truncate().child(parts.length ? parts.join("/") + "/" : "")).child(div().min_w(0).truncate().text_color(t.muted).child(name)))
+            .child(h_flex().h(18).px(5).gap(3).items_center().justify_center().rounded(4).bg(t.accent + "33").text_size(10).text_color(t.foreground)
+              .child(String(k)).child(svg("mods/reviewer/comment.svg").size(10)));
+        })));
   }
 
   pick(path, cx) {
