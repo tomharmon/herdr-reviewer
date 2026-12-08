@@ -458,6 +458,15 @@ fill, `foreground` text at 13px. Top to bottom:
   `on_item_click` (keys `r:<row>` and `c:<comment id>`) and
   the diff's own right mouse down and up (ask about the picked lines). A `TextareaState` for the
   comment, created in `init`, with `submit` → `addComment`.
+  Herdr limits explicit item sizes to 100,000 entries. Above that, keep the
+  complete logical `items`, `sizes` and pixel offsets for hit testing and
+  sticky headers, but give the native list batches of adjacent items whose
+  heights sum their members. Render each batch as a fixed-height vertical
+  stack without dropping any rows. Reserve two batch slots to isolate a
+  requested scroll target, so navigation and comment centering stay exact.
+  On mouse-down remember both the logical item key and the batch key; a
+  batch click dispatches to the pressed logical item only if its batch key
+  matches. Small diffs retain one native item per logical item.
 - `ask.js`: `pickAgent()`, `ask({ title, context, sent })` → opens this
   mod as a dialog overlay with props `{ dialog: true, title, context,
   sent }`, or sends with `hc send` and sets the `sent` key itself;

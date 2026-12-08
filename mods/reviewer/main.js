@@ -80,6 +80,7 @@ const OPEN = "reviewer.open", OPEN_TTL = 30_000, WRAP = "reviewer.wrap", SPLIT =
 // Diff lines shown at most; with the unchanged lines filled in, file lines at
 // most (a bigger file shows its hunks only). A fold this short is just shown.
 const DIFF_LINES = 1500, FILE_LINES = 30000, FILE_BYTES = 2_000_000, SHORT_GAP = 2;
+const MAX_LIST_ITEMS = 100_000;
 // Lines an arrow on a fold shows per click.
 const STEP = 15;
 // Flags for the automatic git reads (the same ones Herdr's Changes panel
@@ -245,7 +246,7 @@ export default class Changes extends View {
     if (props()?.dialog) { this.dialog = Object.create(Dialog.prototype); this.dialog.init(_props, cx); return; }
     // Opened with mod.open as a dialog: closes itself once something is sent.
     this.overlay = props()?.overlay ?? null;
-    this.files = []; this.docs = new Map(); this.viewed = {}; this.expanded = new Set(); this.folded = new Set(); this.openDirs = new Set(); this.headAt = new Map(); this.items = []; this.sizes = []; this.diffWidth = 0; this.gutter = 30;
+    this.files = []; this.docs = new Map(); this.viewed = {}; this.expanded = new Set(); this.folded = new Set(); this.openDirs = new Set(); this.headAt = new Map(); this.items = []; this.sizes = []; this.listItems = []; this.listSizes = []; this.listStride = 1; this.diffWidth = 0; this.gutter = 30;
     this.comments = []; this.composer = null; this.drag = null; this.closedComments = new Set(); this.fullFiles = new Set(); this.handle = cx.focus_handle(); this.scroll = VirtualListScrollHandle.new();
     this.fontSize = codeSize(); this.row = rowOf(this.fontSize); this.unfolded = new Set(); this.collapsed = new Set();
     this.scope = "work"; this.sha = null; this.scopeInfo = null; this.choosingScope = false; this.range = ["HEAD"]; this.filePlan = null; this.log = null; this.refreshPending = false;
@@ -1065,11 +1066,21 @@ export default class Changes extends View {
   // (its top at or above the view's), and the next frame asks again, the top now being near.
   scrollToTop(i) {
     let view = 0; try { view = this.scroll.viewport_size().height; } catch {}
-    if (!view || this.tops[i] <= this.scrollY()) { this.scroll.scroll_to_item(i, "top"); return; }
+    if (!view || this.tops[i] <= this.scrollY()) { this.scrollItem(i, "top"); return; }
     let j = i;
     while (j < this.items.length - 1 && this.tops[j] + this.sizes[j] < this.tops[i] + view) j++;
-    this.scroll.scroll_to_item(j, "top");
+    this.scrollItem(j, "top");
     this.topAfter = i;
+  }
+  scrollItem(i, strategy) {
+    // Keep the requested row separate so top/center targets remain exact in a batch.
+    if (this.listStride > 1) this.batchItems(i);
+    this.scroll.scroll_to_item(this.listIndex(i), strategy);
+  }
+  listIndex(i) {
+    let lo = 0, hi = this.listItems.length - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (this.listItems[mid].start <= i) lo = mid; else hi = mid - 1; }
+    return lo;
   }
   side() { const v = shared(SIDE) ?? props()?.tree_side; return v === "right" ? "right" : "left"; }
 
@@ -1319,6 +1330,27 @@ export default class Changes extends View {
     this.items = items; this.sizes = items.map((it) => it.height);
     this.tops = []; let acc = 0;
     for (const h of this.sizes) { this.tops.push(acc); acc += h; }
+    this.batchItems();
+  }
+
+  // Herdr accepts at most 100,000 explicit sizes. Batch adjacent logical items
+  // rather than truncating the diff; hit testing still uses the original rows.
+  batchItems(anchor = -1) {
+    const n = this.items.length, endY = n ? this.tops[n - 1] + this.sizes[n - 1] : 0;
+    // Leave two spare slots for splitting a batch around a scroll target.
+    this.listStride = n <= MAX_LIST_ITEMS ? 1 : Math.ceil(n / (MAX_LIST_ITEMS - 2));
+    const batches = [], add = (start, end) => {
+      if (start >= end) return;
+      batches.push({ start, end, key: end === start + 1 ? this.items[start].key : `b:${this.items[start].key}`,
+        height: (end < n ? this.tops[end] : endY) - this.tops[start] });
+    };
+    for (let start = 0; start < n; start += this.listStride) {
+      const end = Math.min(n, start + this.listStride);
+      if (anchor >= start && anchor < end) { add(start, anchor); add(anchor, anchor + 1); add(anchor + 1, end); }
+      else add(start, end);
+    }
+    this.listItems = batches;
+    this.listSizes = batches.map((batch) => batch.height);
   }
 
   // A comment is a card inset under the code: 14px in from each side, 6px
@@ -1408,9 +1440,10 @@ export default class Changes extends View {
   pressDiff(e, cx, button = "left") {
     const z = Number(settings().zoom) || 1;
     if (button === "left") this.pressX = e.local_position ? e.local_position.x / z : null;
-    this.drag = null; this.pressCard = null;
+    this.drag = null; this.pressCard = null; this.pressItemKey = null; this.pressListKey = null;
     if (!e.local_position) return;
     const y = e.local_position.y / z + this.scrollY(), at = this.indexAt(y), it = at < 0 ? null : this.items[at];
+    if (button === "left" && it) { this.pressItemKey = it.key; this.pressListKey = this.listItems[this.listIndex(at)].key; }
     // A right press on a fold asks about the hunk after it, at once.
     if (button === "right" && it?.kind === "fold") { if (it.hunk >= 0) this.itemAsk(`r:${it.hunk}:${it.path}`, cx); return; }
     // A comment card: note which header button the press is on; the trash starts a hold.
@@ -1470,7 +1503,7 @@ export default class Changes extends View {
     // The box opens under the clicked lines; one that would start below the view is brought into it.
     let view = 0; try { view = this.scroll.viewport_size().height; } catch {}
     if (scrollTo < 0 && this.editorAt >= 0 && view && this.tops[this.editorAt] + 40 > this.scrollY() + view) scrollTo = this.editorAt;
-    if (scrollTo >= 0) this.scroll.scroll_to_item(scrollTo, "center");
+    if (scrollTo >= 0) this.scrollItem(scrollTo, "center");
     cx.timer.after(300, () => this.note.focus());
     cx.notify();
   }
@@ -1480,7 +1513,7 @@ export default class Changes extends View {
     this.open = path;
     if (this.collapsedFile(path)) { this.expanded.add(path); this.folded.delete(path); this.rebuild(); }
     const i = this.items.findIndex((it) => it.kind === "comment" && it.path === path);
-    if (i >= 0) this.scroll.scroll_to_item(i, "center");
+    if (i >= 0) this.scrollItem(i, "center");
     cx.notify();
   }
 
@@ -1953,7 +1986,7 @@ export default class Changes extends View {
     const viewedCount = this.files.filter((f) => this.isViewed(f.path)).length, pinned = this.sticky(), fullPath = this.mainFile() ?? "", fullDoc = this.docs.get(fullPath), fullOn = this.full(fullPath), fullCan = Boolean(fullDoc?.gaps.length);
     this.drawnY = this.scrollY();
     // The second half of scrollToTop, once the first move has been drawn.
-    if (this.topAfter != null) { const i = this.topAfter; this.topAfter = null; cx.timer.after(1, (cx) => { this.scroll.scroll_to_item(i, "top"); cx.notify(); }); }
+    if (this.topAfter != null) { const i = this.topAfter; this.topAfter = null; cx.timer.after(1, (cx) => { this.scrollItem(i, "top"); cx.notify(); }); }
     const button = (id, label, primary, action) => div().id(id).h(24).px(10).flex().items_center().rounded(6).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground).text_size(12).font_medium().cursor_pointer().hover((s) => s.opacity(0.88)).on_click(action).child(label);
     const link = (id, label, action) => div().id(id).h(24).px(8).flex().items_center().rounded(6).text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(action).child(label);
     // In a pane Herdr draws the frame (border, focus ring, a header naming it "Changes"); elsewhere the panel draws its own.
@@ -2004,8 +2037,10 @@ export default class Changes extends View {
           .child(div().w_full().min_w(this.diffWidth).h_full().on_mouse_down("left", (e, cx) => this.pressDiff(e, cx)).on_mouse_move((e, cx) => this.dragDiff(e, cx)).on_mouse_up("left", (_e, cx) => this.releaseDiff(cx))
             .on_mouse_down("right", (e, cx) => this.pressDiff(e, cx, "right")).on_mouse_up("right", (_e, cx) => this.releaseDiff(cx))
             // The sticky header follows the scroll: redraw on each wheel step (the offset read is the list's, already moved).
-            .on_scroll_wheel((_e, cx) => cx.notify()).child(v_virtual_list("changes-diff", this.items.length, this.sizes.length ? this.sizes : this.row, (i) => this.items[i].key,
-            (range) => this.items.slice(range.start, range.end).map((it) => this.item(it, t, colors, target, commented))).size_full().track_scroll(this.scroll)
+            .on_scroll_wheel((_e, cx) => cx.notify()).child(v_virtual_list("changes-diff", this.listItems.length, this.listSizes.length ? this.listSizes : this.row, (i) => this.listItems[i].key,
+            (range) => this.listItems.slice(range.start, range.end).map((batch) => batch.end === batch.start + 1
+              ? this.item(this.items[batch.start], t, colors, target, commented)
+              : v_flex().w_full().h(batch.height).flex_none().children(this.items.slice(batch.start, batch.end).map((it) => this.item(it, t, colors, target, commented))))).size_full().track_scroll(this.scroll)
             .on_item_click((k, cx) => this.itemClick(k, cx)))))
         // The comment box over its gap in the list, moving with the scroll; its
         // measured height sizes the gap. Drawn under the sticky header.
@@ -2041,6 +2076,10 @@ export default class Changes extends View {
 
   // A press on a list row: its key says what it is (`h:<path>` header, `r:<i>:<path>` line, `z:<gap>:<path>` a fold, `c:<id>` comment).
   itemClick(k, cx) {
+    if (k.startsWith("b:")) {
+      if (k !== this.pressListKey || !this.pressItemKey) return;
+      k = this.pressItemKey;
+    }
     const kind = k[0], rest = k.slice(2), j = rest.indexOf(":");
     if (kind === "h") this.headPress(rest, this.pressX, false, cx);
     // A comment: the header's fold toggle folds or opens it, the pencil edits it (the trash works by holding, in pressDiff).

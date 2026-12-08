@@ -149,7 +149,9 @@ waits up to 30 seconds for Reviewer to show that repo, then is dropped. A
 
 The version is the `version` field in `mods/reviewer/mod.json`; each release
 is tagged `v<version>`. Quote that field when reporting a problem. Version
-0.14.0 was tested on Herdr 0.1.20 (`herdr-app` 0.1.20).
+0.14.1 was tested with `herdr-app` 0.1.20.
+
+Regression tests: `node --test tests/*.test.cjs` (Node.js 18 or newer).
 
 `RECIPE.md` is the full brief this mod was built from: an agent with an
 empty folder can rebuild it from there.
