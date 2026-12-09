@@ -12,8 +12,9 @@ message.
 **Every changed file in one scrolling list.** Each file has a header that
 sticks to the top while you read it. Click the eye to mark a file
 reviewed: the eye fills in and the file folds away. A reviewed mark drops
-by itself when that file's diff changes. The copy icon after a path copies
-it.
+by itself when that file's diff changes. The reset arrow beside the reviewed
+count marks every file in the current review scope as not reviewed, without
+removing draft comments. The copy icon after a path copies it.
 
 **Diffs that are easy to read.** Syntax colors (One Dark Pro by default),
 old and new line numbers side by side, and clear red and green rows.
@@ -149,9 +150,12 @@ waits up to 30 seconds for Reviewer to show that repo, then is dropped. A
 
 The version is the `version` field in `mods/reviewer/mod.json`; each release
 is tagged `v<version>`. Quote that field when reporting a problem. Version
-0.14.1 was tested with `herdr-app` 0.1.20.
+0.15.0 was tested with `herdr-app` 0.1.21 and herdr-core (`hc`) 0.1.23
+(`herdr` is not installed on the test machine).
 
 Regression tests: `node --test tests/*.test.cjs` (Node.js 18 or newer).
+Synthetic loader/layout benchmark: `node scripts/benchmark.cjs [baseline-revision]`.
+It excludes real Git/file I/O, syntax highlighting, and native UI latency.
 
 `RECIPE.md` is the full brief this mod was built from: an agent with an
 empty folder can rebuild it from there.

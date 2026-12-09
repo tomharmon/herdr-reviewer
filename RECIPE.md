@@ -290,7 +290,13 @@ fill, `foreground` text at 13px. Top to bottom:
 - **Add comment** (the button, or cmd/ctrl-enter in the textarea) saves
   it: the box appears inline under the last line, the file list shows the
   count, the header shows "Submit review · N". Comments can be added on
-  several files; switching files keeps them.
+  several files; switching files keeps them. Persist the new draft list
+  before layout work. Replace the editor's gap with the measured saved
+  card and adjust subsequent pixel offsets and native batches, rather
+  than rebuilding every file twice. Invalidate that file's layout cache.
+  Ignore queued list clicks until the next mouse-down so saving cannot
+  reopen the card. Delayed textarea focus checks the composer's identity
+  before focusing, so it cannot focus a closed or replaced editor.
 - **The pencil on an inline comment** edits it: the box opens with its text
   and lines, Save (or cmd/ctrl-enter) replaces it, Esc or Cancel leaves it as
   it was, and holding the trash removes it.
@@ -458,7 +464,7 @@ fill, `foreground` text at 13px. Top to bottom:
   `on_item_click` (keys `r:<row>` and `c:<comment id>`) and
   the diff's own right mouse down and up (ask about the picked lines). A `TextareaState` for the
   comment, created in `init`, with `submit` → `addComment`.
-  Herdr limits explicit item sizes to 100,000 entries. Above that, keep the
+  Herdr limits explicit item sizes to 10,000 entries. Above that, keep the
   complete logical `items`, `sizes` and pixel offsets for hit testing and
   sticky headers, but give the native list batches of adjacent items whose
   heights sum their members. Render each batch as a fixed-height vertical
@@ -570,10 +576,28 @@ fill, `foreground` text at 13px. Top to bottom:
 
 ## Continuous scroll and viewed (0.10.0)
 
-- Every changed file's diff is read (`loadAll`: one `git diff <range> --no-renames`
-  cut by path with `splitDiff`, untracked files read; at most `MAX_DOCS` files;
-  a file whose diff text hash is unchanged is left alone) into `this.docs`
-  (path -> `{ lines, rows, gaps, index, raw, fp, unfolded }`). `rebuild()`
+- After metadata refresh, `loadAll` reads the selected file first, not a
+  repository-wide patch or the first 150 files in tree order. Subsequent
+  100 ms viewport polls enqueue files within one viewport above and below
+  the visible area. Track each generation's pending reads, checked files,
+  and failures; clicks and refreshes share existing reads. At most two
+  reads run at once, including obsolete reads finishing after a refresh.
+  Explicit selection promotes queued nearby work. A refresh invalidates
+  old completions, resolves abandoned queue entries and revalidates the
+  selected and nearby cached files. Failed reads display an error rather
+  than an endless loading placeholder; a click or refresh retries them,
+  but viewport polling does not retry them in a loop.
+- A tracked read is `git --literal-pathspecs diff <range> --no-renames -- <path>`
+  (plus the usual no-external-diff, no-textconv and no-color flags).
+  Multi-commit single/combined plans retain their ranges; disjoint parts
+  read just that path once per part. Untracked/unborn added files are read
+  directly. A file whose diff text hash is unchanged is left alone in
+  `this.docs` (path -> `{ lines, rows, gaps, index, raw, fp, unfolded,
+  maxNumber, widest, layout }`). Measure line numbers and widest text once
+  per document, not by rescanning all loaded code on each arrival. Cache
+  per-file item layouts by font, widths, wrapping, split mode, full-file and
+  unfold state, scope and comment identities/fold states. Only the active
+  composer/drag file bypasses that cache. `rebuild()`
   makes one list: per file a header item (`h:<path>`), whole-file comments, the
   rows (`r:<i>:<path>`), folds (`z:<gap>:<path>`) and comments (`c:<id>`), with
   a 22px gap item (`s:<path>`) before every header but the first. Files
@@ -587,7 +611,13 @@ fill, `foreground` text at 13px. Top to bottom:
   The same eye sits before each tree row's status letter (tooltip "Mark as
   reviewed" / "Reviewed · click to unmark"). A reviewed header reads
   "Reviewed" (or "Reviewed · click to show" when folded) in `accent`, and
-  the toolbar's count "N files · M reviewed". Right after the path (which
+  the toolbar's count "N files · M reviewed". When M is nonzero, a 24px
+  icon button immediately after that count shows Lucide `rotate-ccw.svg`
+  at 14px, with tooltip "Mark all files as not reviewed". It clears and
+  persists only the current repo/scope's reviewed marks, removes file folds
+  for those marked paths, and rebuilds the list. Drafts, the open composer,
+  other scopes/repos and unrelated manual file/directory folds remain.
+  Right after the path (which
   no longer stretches; a spacer after the button does), an 18px button
   with a 12px `copy.svg` in `dim` (`hover` fill) copies the repo-relative
   path with `cx.write_to_clipboard` and shows `check.svg` in `accent` for
@@ -606,7 +636,10 @@ fill, `foreground` text at 13px. Top to bottom:
   the offset moved (a scrollbar drag). Presses on it stop there (down, up and
   click); a click acts like the header's and then scrolls the file's own
   header to the top. `topFile()` (the tree highlight, `reviewer.ask`) is
-  polled with it.
+  polled with it. Use binary search over pixel offsets for the current row
+  and indexed file-header boundaries for sticky headers and the main file;
+  rendering and scroll polling must not walk every code row. Cache the
+  commented-line set when layout/comments change, rather than each frame.
 - Viewed: shared `reviewer.viewed` (`machine:root:scope` -> { path: fp }), fp =
   hash of the file's diff text. `isViewed` is true while the diff still hashes to
   the mark; `setDoc` drops a stale one. A viewed file is folded unless opened
@@ -656,7 +689,12 @@ fill, `foreground` text at 13px. Top to bottom:
   near edge, so an item below the view would land at its bottom:
   `scrollToTop` first scrolls to the item that puts the target at or above
   the top, then on the next frame asks for the target again (now the near
-  edge is the top). Full file keeps its anchor row the same way.
+  edge is the top). Store the destination by file path and stable item key,
+  not an index: re-resolve it when a document arrival inserts earlier rows.
+  Keep centered comment/editor jumps anchored too. Nearby work pauses
+  during navigation until native offsets settle (with a bounded wait for
+  clamped targets); a wheel event cancels the pending jump. Full file keeps
+  its anchor row the same way.
 - Each render, a copy alone in its tab with a home writes
   `reviewer.homes[tab] = home` (dropping tabs that are gone), and answers a
   `reviewer.back` naming its tab (newer than `OPEN_TTL`) with `goBack()` once.

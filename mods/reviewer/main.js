@@ -65,7 +65,7 @@ const NONE = "#00000000", SENT = "reviewer.sent", DRAFTS = "reviewer.drafts", SC
 const SCOPES = ["work", "last", "branch"];
 const LOG_SIZE = 100;
 // From this width the file list is a column beside the diff, not a strip above it.
-const WIDE = 900, LIST_WIDTH = 280, HEAD_H = 34, MAX_DOCS = 150;
+const WIDE = 900, LIST_WIDTH = 280, HEAD_H = 34;
 // The space between one file's last line and the next file's header.
 const FILE_GAP = 22;
 // Where a file header's reviewed eye is, across the header (layout px), with some slack for the click.
@@ -80,7 +80,7 @@ const OPEN = "reviewer.open", OPEN_TTL = 30_000, WRAP = "reviewer.wrap", SPLIT =
 // Diff lines shown at most; with the unchanged lines filled in, file lines at
 // most (a bigger file shows its hunks only). A fold this short is just shown.
 const DIFF_LINES = 1500, FILE_LINES = 30000, FILE_BYTES = 2_000_000, SHORT_GAP = 2;
-const MAX_LIST_ITEMS = 100_000;
+const MAX_LIST_ITEMS = 10_000, LOAD_CONCURRENCY = 2;
 // Lines an arrow on a fold shows per click.
 const STEP = 15;
 // Flags for the automatic git reads (the same ones Herdr's Changes panel
@@ -223,23 +223,6 @@ function wrapText(text, cols) {
 
 // A short fingerprint of a string; a viewed mark is kept with the one of the file's diff, so a changed file loses it.
 const hash = (str) => { let h = 5381; for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0; return `${(h >>> 0).toString(36)}:${str.length}`; };
-// `git diff` of several files, cut into each file's lines by path (no renames, so "a/<p> b/<p>" splits in the middle).
-function splitDiff(text) {
-  const out = new Map();
-  let path = null, cur = [];
-  const flush = () => { if (path !== null) { while (cur.length && cur[cur.length - 1] === "") cur.pop(); out.set(path, cur); } };
-  for (const line of text.split("\n")) {
-    if (line.startsWith("diff --git a/")) {
-      flush(); cur = [];
-      const rest = line.slice(13), n = (rest.length - 3) / 2;
-      path = Number.isInteger(n) && rest.slice(n, n + 3) === " b/" && rest.slice(0, n) === rest.slice(n + 3) ? rest.slice(0, n) : null;
-    }
-    cur.push(line);
-  }
-  flush();
-  return out;
-}
-
 export default class Changes extends View {
   init(_props, cx) {
     // Opened as the send dialog (ask.js): this copy is the dialog, nothing else.
@@ -265,6 +248,7 @@ export default class Changes extends View {
       // wheel redraws at once, a scrollbar drag is caught here.
       const top = this.topFile();
       if (this.handle.is_focused() !== this.ring || top !== this.topShown || this.scrollY() !== this.drawnY) { this.topShown = top; cx.notify(); }
+      this.loadNearby(cx);
     });
     cx.spawn(async (cx) => {
       for (;;) {
@@ -390,6 +374,7 @@ export default class Changes extends View {
         // Draft comments are shared across every view of the repo so switching views never loses them.
         this.comments = this.loadDrafts(root, on);
         if (changedSet) { this.loadViewed(); this.composer = null; }
+        this.resetLoads();
         this.files = files; this.limited = changed.size > 1000; this.error = null;
         this.watch(root, cx);
         if (requested !== null) {
@@ -855,71 +840,34 @@ export default class Changes extends View {
     });
   }
 
-  // Every changed file's diff, in tree order: one `git diff` per run/range for tracked files, files read for the rest.
+  // Load the selected file after metadata refresh; viewport polling handles the rest.
   async loadAll(context, cx) {
-    const root = this.root, on = this.on, files = this.ordered().slice(0, MAX_DOCS), plan = this.filePlan, range = this.range;
-    const runChunks = new Map(), combinedChunks = new Map();
-    let chunks = new Map();
-    if (this.hasHead && files.length) {
-      if (plan) {
-        const runs = this.scopeInfo?.commit?.runs ?? [];
-        await Promise.all(runs.map(async (run, ri) => {
-          const r = await exec("git", [...READ, "-c", "core.quotepath=off", "diff", run.parent, run.tip, "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--"], { cwd: root, on }).catch(() => null);
-          if (r?.code === 0) runChunks.set(ri, splitDiff(r.stdout));
-        }));
-        const byRange = new Map();
-        for (const f of files) {
-          const p = plan.get(f.path);
-          if (p?.mode === "combined") {
-            const k = `${p.range[0]}:${p.range[1]}`;
-            (byRange.get(k) ?? byRange.set(k, { range: p.range, paths: [] }).get(k)).paths.push(f.path);
-          }
-        }
-        await Promise.all([...byRange.values()].map(async ({ range: rRange, paths }) => {
-          for (let i = 0; i < paths.length; i += 200) {
-            const r = await exec("git", [...READ, "-c", "core.quotepath=off", "diff", ...rRange, "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--", ...paths.slice(i, i + 200)], { cwd: root, on }).catch(() => null);
-            if (r?.code === 0) for (const [k, v] of splitDiff(r.stdout)) combinedChunks.set(k, v);
-          }
-        }));
-      } else {
-        const r = await exec("git", [...READ, "-c", "core.quotepath=off", "diff", ...range, "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--"], { cwd: root, on }).catch(() => null);
-        if (r?.code === 0) chunks = splitDiff(r.stdout);
-      }
-    }
-    for (const file of files) {
-      if (this.key() !== context || root !== this.root || this.filePlan !== plan || this.range !== range) return;
-      const p = plan?.get(file.path);
-      const chunk = p ? (p.mode === "single" ? runChunks.get(p.runIdx)?.get(file.path) : p.mode === "combined" ? combinedChunks.get(file.path) : runChunks) : chunks.get(file.path);
-      try { await this.loadDoc(file, chunk, context); }
-      catch { if (this.key() === context && this.range === range) this.setDoc(file.path, ["Cannot preview this diff (too large or unreadable)"], "error"); }
-      cx.notify();
-    }
+    if (this.key() !== context) return;
+    // Metadata is cheap; the selected file must not wait for an entire repo diff.
+    const path = this.open ?? this.files[0]?.path;
+    if (path) await this.ensure(path, cx, true);
   }
-  // One file's diff lines (`chunk`: its part of the whole diff, when there is one) into its doc; unchanged since the last read: left alone.
-  async loadDoc(file, chunk, context) {
+  // Read only this path; unchanged content keeps its tokenized rows and layout.
+  async loadDoc(file, context, loads = this.loads) {
     const path = file.path, root = this.root, on = this.on, plan = this.filePlan, curRange = this.range;
     const p = plan?.get(path);
     let lines, raw;
     if (file.fresh || (!this.hasHead && file.status === "A")) {
       const text = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
-      if (text === null) { lines = ["Cannot preview this file (binary, too large, or unreadable)"]; raw = "unreadable"; }
-      else if (text.includes("\0")) { lines = ["Binary file · no text diff"]; raw = "binary"; }
+      if (text === null) throw new Error("Cannot read file");
+      if (text.includes("\0")) { lines = ["Binary file · no text diff"]; raw = "binary"; }
       else {
         file.add = countLines(text); raw = `new:${hash(text)}`;
         if (this.docs.get(path)?.raw === raw) return;
         lines = [`@@ -0,0 +1,${file.add} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500).map(l => `+${l}`)];
       }
     } else if (p?.mode === "parts") {
-      const runChunks = chunk instanceof Map ? chunk : null;
       lines = [];
       const rawParts = [];
       for (const part of p.parts) {
-        let all = runChunks?.get(part.runIdx)?.get(path);
-        if (!all) {
-          const r = await exec("git", [...READ, "diff", part.run.parent, part.run.tip, "--no-ext-diff", "--no-textconv", "--no-color", "--", path], { cwd: root, on });
-          if (r.code !== 0) throw new Error(r.stderr);
-          all = r.stdout.replace(/\n$/, "").split("\n");
-        }
+        const r = await exec("git", [...READ, "--literal-pathspecs", "diff", part.run.parent, part.run.tip, "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--", path], { cwd: root, on });
+        if (r.code !== 0) throw new Error(r.stderr);
+        const all = r.stdout.replace(/\n$/, "").split("\n");
         rawParts.push(all.join("\n"));
         const label = part.run.commits.length === 1
           ? `Commit ${part.run.short}${part.run.commits[0].subject ? ` · ${part.run.commits[0].subject}` : ""}`
@@ -932,13 +880,9 @@ export default class Changes extends View {
       if (this.docs.get(path)?.raw === raw) return;
     } else {
       const range = p ? p.range : (this.hasHead ? curRange : []);
-      let all;
-      if (chunk) all = chunk;
-      else {
-        const r = await exec("git", [...READ, "diff", ...range, "--no-ext-diff", "--no-textconv", "--no-color", "--", path], { cwd: root, on });
-        if (r.code !== 0) throw new Error(r.stderr);
-        all = r.stdout.replace(/\n$/, "").split("\n");
-      }
+      const r = await exec("git", [...READ, "--literal-pathspecs", "diff", ...range, "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--", path], { cwd: root, on });
+      if (r.code !== 0) throw new Error(r.stderr);
+      const all = r.stdout.replace(/\n$/, "").split("\n");
       raw = hash(all.join("\n"));
       if (this.docs.get(path)?.raw === raw) return;
       const first = all.findIndex((l) => l.startsWith("@@"));
@@ -953,27 +897,101 @@ export default class Changes extends View {
       }
     }
     if (lines.length > (lines.some((l) => l[0] === "=") ? FILE_LINES + DIFF_LINES : DIFF_LINES)) lines = lines.slice(0, DIFF_LINES);
-    if (this.key() === context && root === this.root && this.filePlan === plan && this.range === curRange) this.setDoc(path, lines.map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line), raw);
+    if (this.loads === loads && this.key() === context && root === this.root && this.filePlan === plan && this.range === curRange) this.setDoc(path, lines.map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line), raw);
   }
-  // A file beyond the loaded ones, opened by a click.
-  ensure(path, cx) {
-    const file = this.files.find((f) => f.path === path), context = this.context;
-    if (!file || this.docs.has(path)) return;
-    cx.spawn(async (cx) => { try { await this.loadDoc(file, undefined, context); } catch {} cx.notify(); });
+  resetLoads() {
+    // Resolve abandoned queued requests too: a refresh may be awaiting one.
+    for (const read of this.loads?.queue ?? []) read.done();
+    this.loads = { reads: new Map(), queue: [], active: 0, checked: new Set(), errors: new Set() };
+  }
+
+  ensure(path, cx, force = false, nearby = false) {
+    const file = this.files.find((f) => f.path === path);
+    if (!file) return Promise.resolve();
+    if (!this.loads) this.resetLoads();
+    const loads = this.loads, existing = loads.reads.get(path);
+    if (existing) {
+      if (!nearby) {
+        existing.nearby = false;
+        const i = loads.queue.indexOf(existing);
+        if (i >= 0) loads.queue.unshift(...loads.queue.splice(i, 1));
+        this.pumpLoads(cx);
+      }
+      return existing.promise;
+    }
+    if (!force && this.docs.has(path) && !loads.errors.has(path) && (!nearby || loads.checked.has(path))) return Promise.resolve();
+    if (nearby && loads.errors.has(path)) return Promise.resolve();
+    let done;
+    const promise = new Promise((resolve) => { done = resolve; });
+    const read = { file, promise, done, context: this.context, nearby };
+    loads.reads.set(path, read);
+    if (nearby) loads.queue.push(read); else loads.queue.unshift(read);
+    this.pumpLoads(cx);
+    return promise;
+  }
+
+  pumpLoads(cx) {
+    const loads = this.loads;
+    while ((this.reading ?? 0) < LOAD_CONCURRENCY && loads.queue.length) {
+      if (loads.queue[0].nearby && (this.jump || this.topAfter)) break;
+      const read = loads.queue.shift(), path = read.file.path;
+      loads.active++; this.reading = (this.reading ?? 0) + 1;
+      cx.spawn(async (cx) => {
+        try {
+          await this.loadDoc(read.file, read.context, loads);
+          if (this.loads === loads) { loads.checked.add(path); loads.errors.delete(path); }
+        } catch {
+          if (this.loads === loads && this.key() === read.context) {
+            loads.errors.add(path);
+            this.setDoc(path, ["Cannot preview this diff (too large or unreadable). Click the file to retry."], "error");
+          }
+        } finally {
+          loads.reads.delete(path); loads.active--; this.reading--; read.done();
+          // Old-generation reads still occupy a slot until their I/O finishes.
+          this.pumpLoads(cx);
+          if (this.loads === loads) cx.notify();
+        }
+      });
+    }
+  }
+
+  loadNearby(cx) {
+    if (this.loading || this.topAfter || this.jump || !this.items.length) return;
+    let height = 600; try { height = this.scroll.viewport_size().height || height; } catch {}
+    const y = this.scrollY(), start = Math.max(0, this.indexAt(Math.max(0, y - height))), paths = new Set();
+    for (let i = start; i < this.items.length && this.tops[i] < y + height * 2; i++) {
+      const path = this.items[i].path;
+      if (path && (!this.collapsedFile(path) || this.isViewed(path))) paths.add(path);
+    }
+    for (const path of paths) this.ensure(path, cx, false, true);
+    if (this.loads) this.pumpLoads(cx);
   }
 
   clearDocs() {
+    this.resetLoads(); this.jump = null; this.topAfter = null;
     this.docs = new Map(); this.expanded = new Set(); this.folded = new Set(); this.openDirs = new Set(); this.measure();
   }
   // The rows, folds and anchors of one file's diff. `raw` fingerprints it (a viewed mark holds only while it is the same).
   setDoc(path, lines, raw) {
+    const visible = this.itemAt(this.scrollY()), anchor = this.jump ?? (visible ? { key: visible.key, path: visible.path } : null);
+    const oldTop = visible ? this.tops[this.indexAt(this.scrollY())] : null;
     const prev = this.docs.get(path), rows = diffRows(lines, languageOf(path)), gaps = [], index = new Map();
     rows.forEach((r, i) => { if (r.gap !== undefined) (gaps[r.gap] ??= []).push(i); });
     rows.forEach((r, i) => { const k = descKey(desc(r)); if (!index.has(k)) index.set(k, i); });
-    this.docs.set(path, { lines, rows, gaps, index, raw, fp: raw, unfolded: prev?.unfolded ?? new Map() });
+    let maxNumber = 0, widest = 0;
+    for (const r of rows) maxNumber = Math.max(maxNumber, r.number ?? 0, r.old ?? 0);
+    for (const line of lines) widest = Math.max(widest, widthOf(line));
+    this.docs.set(path, { lines, rows, gaps, index, raw, fp: raw, maxNumber, widest, unfolded: prev?.unfolded ?? new Map() });
     if (this.viewed[path] === "?") { this.viewed[path] = raw; this.saveViewed(); }
     else if (this.viewed[path] && this.viewed[path] !== raw) { delete this.viewed[path]; this.saveViewed(); }
     this.measure();
+    if (anchor) {
+      let at = this.items.findIndex((it) => it.key === anchor.key);
+      if (at < 0) at = this.headAt.get(anchor.path) ?? -1;
+      if (at >= 0 && (this.jump || this.tops[at] !== oldTop)) {
+        if (anchor.strategy === "center") this.scrollItem(at, "center"); else this.scrollToTop(at);
+      }
+    }
   }
 
   // Viewed marks of the shown repo and scope: { path: fingerprint of the diff when it was marked }.
@@ -996,6 +1014,11 @@ export default class Changes extends View {
     else { this.viewed[path] = this.docs.get(path)?.fp ?? "?"; this.expanded.delete(path); this.folded.delete(path); this.ensure(path, cx); }
     this.saveViewed(); this.rebuild(); cx.notify();
   }
+  unmarkAllViewed(cx) {
+    for (const path of Object.keys(this.viewed)) this.folded.delete(path);
+    this.viewed = {};
+    this.saveViewed(); this.rebuild(); cx.notify();
+  }
   // A viewed file's diff is folded to its header unless opened; any file can also be folded by hand.
   collapsedFile(path) { return this.folded.has(path) || (this.isViewed(path) && !this.expanded.has(path)); }
   toggleFold(path, cx) {
@@ -1011,12 +1034,13 @@ export default class Changes extends View {
   // The sticky header: the file whose own header has scrolled off the top,
   // pinned there until the gap before the next file pushes it up (`top` <= 0).
   sticky() {
-    const y = this.scrollY();
-    let at = -1, top = 0;
-    for (let i = 0, acc = 0; i < this.items.length && acc <= y; acc += this.sizes[i], i++) if (this.items[i].kind === "head") { at = i; top = acc; }
-    if (at < 0 || top >= y) return null;
-    let end = top;
-    for (let i = at; i < this.items.length && this.items[i].kind !== "gap"; i++) end += this.sizes[i];
+    const y = this.scrollY(), heads = this.headRows ?? [];
+    let lo = 0, hi = heads.length - 1;
+    if (hi < 0 || this.tops[heads[0].at] >= y) return null;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (this.tops[heads[mid].at] <= y) lo = mid; else hi = mid - 1; }
+    const { at, end: endAt } = heads[lo], top = this.tops[at];
+    if (top >= y) return null;
+    const end = endAt < this.items.length ? this.tops[endAt] : this.tops.at(-1) + this.sizes.at(-1);
     const shift = Math.min(0, end - y - HEAD_H);
     return shift <= -HEAD_H ? null : { it: this.items[at], top: shift };
   }
@@ -1053,11 +1077,8 @@ export default class Changes extends View {
     cx.notify();
   }
   topFile() {
-    try {
-      const y = this.scrollY(); let acc = 0;
-      for (let i = 0; i < this.items.length; i++) { acc += this.sizes[i]; if (acc > y) return this.items[i].path ?? null; }
-    } catch {}
-    return this.items.length ? this.items[this.items.length - 1].path ?? null : null;
+    const i = this.indexAt(this.scrollY());
+    return (i < 0 ? this.items.at(-1) : this.items[i])?.path ?? null;
   }
   current() { return this.topShown ?? this.open; }
   scrollToFile(path) { const i = this.headAt.get(path); if (i !== undefined) this.scrollToTop(i); }
@@ -1065,17 +1086,36 @@ export default class Changes extends View {
   // item below the view would land at the bottom: the view is first moved just past it
   // (its top at or above the view's), and the next frame asks again, the top now being near.
   scrollToTop(i) {
+    if (!this.items[i]) return;
+    const it = this.items[i];
+    this.jump = { path: it.path, key: it.key, strategy: "top" };
     let view = 0; try { view = this.scroll.viewport_size().height; } catch {}
-    if (!view || this.tops[i] <= this.scrollY()) { this.scrollItem(i, "top"); return; }
+    if (!view || this.tops[i] <= this.scrollY()) { this.scrollItem(i, "top", true); this.topAfter = this.jump; return; }
     let j = i;
     while (j < this.items.length - 1 && this.tops[j] + this.sizes[j] < this.tops[i] + view) j++;
-    this.scrollItem(j, "top");
-    this.topAfter = i;
+    this.scrollItem(j, "top", true);
+    this.topAfter = this.jump;
   }
-  scrollItem(i, strategy) {
+  scrollItem(i, strategy, transient = false) {
+    const it = this.items[i];
+    if (!it) return;
+    if (!transient) { this.jump = { path: it.path, key: it.key, strategy }; this.topAfter = this.jump; }
     // Keep the requested row separate so top/center targets remain exact in a batch.
     if (this.listStride > 1) this.batchItems(i);
     this.scroll.scroll_to_item(this.listIndex(i), strategy);
+  }
+
+  settleJump(jump, cx) {
+    cx.timer.after(30, (cx) => {
+      if (this.jump !== jump) return;
+      const y = this.scrollY();
+      jump.stable = y === jump.lastY ? (jump.stable ?? 0) + 1 : 0;
+      jump.lastY = y; jump.polls = (jump.polls ?? 0) + 1;
+      // A bottom-clamped target may never be at the very top. Wait for native
+      // layout to stop moving, not for an impossible exact pixel offset.
+      if (jump.stable >= 2 || jump.polls >= 10) { this.jump = null; cx.notify(); }
+      else this.settleJump(jump, cx);
+    });
   }
   listIndex(i) {
     let lo = 0, hi = this.listItems.length - 1;
@@ -1090,7 +1130,7 @@ export default class Changes extends View {
   measure() {
     const ch = charOf(this.fontSize);
     let top = 0, widest = 0;
-    for (const d of this.docs.values()) { for (const r of d.rows) top = Math.max(top, r.number ?? 0, r.old ?? 0); for (const l of d.lines) if (l.length > widest || (l.length * 2 > widest && widthOf(l) > widest)) widest = Math.max(widest, widthOf(l)); }
+    for (const d of this.docs.values()) { top = Math.max(top, d.maxNumber ?? 0); widest = Math.max(widest, d.widest ?? 0); }
     this.gutter = Math.max(30, Math.ceil(String(top).length * ch + 10));
     this.diffWidth = this.wrapOn() ? 0 : this.splitOn() ? Math.max(600, 2 * (Math.ceil(widest * ch) + this.gutter + 16 + 20)) : Math.max(300, Math.ceil(widest * ch) + this.gutterWidth() + 20);
     this.rebuild();
@@ -1170,7 +1210,7 @@ export default class Changes extends View {
     const end = y + (view || 600), n = this.items.length, bottom = n ? this.tops[n - 1] + this.sizes[n - 1] : 0;
     let best = null, most = -1, cur = null, start = 0;
     const close = (stop) => { if (!cur) return; const seen = Math.min(stop, end) - Math.max(start, y); if (seen > most) { most = seen; best = cur; } };
-    for (let i = 0; i < n; i++) if (this.items[i].kind === "head") { close(this.tops[i]); cur = this.items[i].path; start = this.tops[i]; }
+    for (const head of this.headRows ?? []) { close(this.tops[head.at]); cur = this.items[head.at].path; start = this.tops[head.at]; }
     close(bottom);
     return best ?? this.open;
   }
@@ -1228,19 +1268,10 @@ export default class Changes extends View {
   // comment is ever hidden or lost when switching views.
   rebuild() {
     this.builtWrap = this.wrapOn(); this.builtCols = this.cols(); this.builtSplit = this.splitOn(); this.builtHalf = this.halfCols();
-    const target = this.target(), editing = this.composer?.editing ?? null, items = [], curScopeId = this.scopeId();
+    const target = this.target(), editing = this.composer?.editing ?? null, items = [];
     this.headAt = new Map();
-    const mk = (c, path, detached = false, rows = null, from = -1, to = -1) => {
-      const closed = this.closedComments.has(c.id), wrapped = this.commentLines(c.text);
-      const snippetLines = detached ? this.commentSnippetLines(c) : [];
-      const spanText = this.commentSpanText(c, rows, from, to);
-      const origin = c.scopeLabel && (detached || (c.scopeId && c.scopeId !== curScopeId)) ? c.scopeLabel : null;
-      return {
-        key: `c:${c.id}`, kind: "comment", id: c.id, path, text: c.text, wrapped, closed,
-        whole: Boolean(c.whole), detached, spanText, origin, snippetLines, from, to,
-        height: this.commentHeight(wrapped.length, closed, snippetLines.length),
-      };
-    };
+    const mk = (...args) => this.commentItem(...args);
+    const dimensions = [this.fontSize, this.row, this.builtWrap, this.builtCols, this.builtSplit, this.builtHalf, this.diffView(), this.scopeId()].join("|");
     // The comment box sits in the list as a gap of its height (`boxH`, measured
     // once drawn) where the comment goes; the box itself is drawn over that gap
     // (a row can't hold a textarea). The comment being edited gives up its place to it.
@@ -1256,6 +1287,12 @@ export default class Changes extends View {
       items.push({ key: `h:${path}`, kind: "head", path, f, collapsed, viewed: this.isViewed(path), height: HEAD_H });
       if (collapsed) continue;
       const mine = this.comments.filter((c) => c.path === path);
+      const start = items.length, cacheKey = `${dimensions}|${this.full(path)}|${JSON.stringify([...(d?.unfolded ?? [])])}|${mine.map((c) => this.closedComments.has(c.id)).join()}`;
+      const cached = d?.layout, cacheable = ed?.path !== path && target?.path !== path;
+      if (cacheable && cached?.key === cacheKey && cached.comments.length === mine.length && mine.every((c, i) => cached.comments[i] === c)) {
+        for (const it of cached.items) items.push(it);
+        continue;
+      }
       for (const c of mine) if (c.whole && c.id !== editing) items.push(mk(c, path, false));
       const under = new Map(), keep = new Set();
       const reach = (from, to) => { for (let j = Math.max(0, from); j <= to; j++) { const g = d.rows[j]?.gap; if (g !== undefined) keep.add(g); } };
@@ -1305,6 +1342,7 @@ export default class Changes extends View {
         for (const x of e.l === e.r ? [i] : [e.l, e.r]) { if (x === null) continue; for (const c of under.get(x) ?? []) items.push(c); }
         if (target?.path === path && (target.to === e.l || target.to === e.r)) editor(path);
       });
+      if (cacheable) d.layout = { key: cacheKey, comments: mine, items: items.slice(start) };
     }
     // Comments on files that are not part of the currently selected diff view.
     const otherPaths = [...new Set([
@@ -1330,10 +1368,17 @@ export default class Changes extends View {
     this.items = items; this.sizes = items.map((it) => it.height);
     this.tops = []; let acc = 0;
     for (const h of this.sizes) { this.tops.push(acc); acc += h; }
+    this.headRows = [];
+    let head = null;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].kind === "gap" && head) { head.end = i; head = null; }
+      if (items[i].kind === "head") { head = { at: i, end: items.length }; this.headRows.push(head); }
+    }
+    this.commentMarks();
     this.batchItems();
   }
 
-  // Herdr accepts at most 100,000 explicit sizes. Batch adjacent logical items
+  // Herdr accepts at most 10,000 explicit sizes. Batch adjacent logical items
   // rather than truncating the diff; hit testing still uses the original rows.
   batchItems(anchor = -1) {
     const n = this.items.length, endY = n ? this.tops[n - 1] + this.sizes[n - 1] : 0;
@@ -1358,6 +1403,21 @@ export default class Changes extends View {
   // card's text is wrapped here (wrapText) and drawn a line per row of a set
   // height: the height worked out is the height drawn, however it wraps.
   commentInset() { return 14; }
+  commentItem(c, path, detached = false, rows = null, from = -1, to = -1) {
+    const closed = this.closedComments.has(c.id), wrapped = this.commentLines(c.text);
+    const snippetLines = detached ? this.commentSnippetLines(c) : [];
+    const origin = c.scopeLabel && (detached || (c.scopeId && c.scopeId !== this.scopeId())) ? c.scopeLabel : null;
+    return { key: `c:${c.id}`, kind: "comment", id: c.id, path, text: c.text, wrapped, closed,
+      whole: Boolean(c.whole), detached, spanText: this.commentSpanText(c, rows, from, to), origin, snippetLines, from, to,
+      height: this.commentHeight(wrapped.length, closed, snippetLines.length) };
+  }
+  commentMarks() {
+    this.commented = new Set();
+    for (const c of this.comments) {
+      const anchor = !c.whole && this.anchorComment(this.docs.get(c.path), c);
+      if (anchor) for (let i = anchor.from; i <= anchor.to; i++) this.commented.add(`${c.path}|${i}`);
+    }
+  }
   commentLine() { return Math.round(this.fontSize * 1.5); }
   snippetLine() { return Math.round(this.fontSize * 1.4); }
   commentSpanText(c, rows = null, from = -1, to = -1) {
@@ -1438,6 +1498,7 @@ export default class Changes extends View {
   // mouse events find the row under the pointer from the scroll offset.
   // The right button picks lines the same way, and its release asks the agent about them.
   pressDiff(e, cx, button = "left") {
+    this.ignoreClick = false;
     const z = Number(settings().zoom) || 1;
     if (button === "left") this.pressX = e.local_position ? e.local_position.x / z : null;
     this.drag = null; this.pressCard = null; this.pressItemKey = null; this.pressListKey = null;
@@ -1504,7 +1565,8 @@ export default class Changes extends View {
     let view = 0; try { view = this.scroll.viewport_size().height; } catch {}
     if (scrollTo < 0 && this.editorAt >= 0 && view && this.tops[this.editorAt] + 40 > this.scrollY() + view) scrollTo = this.editorAt;
     if (scrollTo >= 0) this.scrollItem(scrollTo, "center");
-    cx.timer.after(300, () => this.note.focus());
+    const composer = this.composer;
+    cx.timer.after(300, () => { if (this.composer === composer) this.note.focus(); });
     cx.notify();
   }
 
@@ -1531,11 +1593,15 @@ export default class Changes extends View {
     this.composer = null; this.note.set_value(""); this.noteText = ""; this.rebuild(); this.handle.focus(); cx.notify();
   }
 
-  setComments(list, cx) {
-    this.comments = list; this.rebuild();
+  persistComments(list) {
     const drafts = { ...(shared(DRAFTS) ?? {}) }, k = this.draftKey();
     if (list.length) drafts[k] = list; else delete drafts[k];
     setShared(DRAFTS, drafts);
+    this.comments = list;
+  }
+
+  setComments(list, cx) {
+    this.persistComments(list); this.rebuild();
     cx?.notify();
   }
 
@@ -1573,8 +1639,21 @@ export default class Changes extends View {
       comment.scopeLabel = this.scopeLabel();
     }
     const list = old ? this.comments.map((x) => x.id === c.editing ? comment : x) : [...this.comments, comment];
-    this.setComments(list);
-    this.closeComposer(cx);
+    // Persist before touching layout, then replace only the editor's measured gap.
+    this.persistComments(list);
+    const at = this.editorAt, gap = this.items[at];
+    this.composer = null; this.drag = null; this.note.set_value(""); this.noteText = "";
+    this.ignoreClick = true;
+    if (d) delete d.layout;
+    if (gap?.kind === "editor" && gap.path === c.path) {
+      const detached = !c.whole && !t;
+      const item = this.commentItem(comment, c.path, detached, t ? d.rows : null, t?.from ?? -1, t?.to ?? -1);
+      const delta = item.height - gap.height;
+      this.items[at] = item; this.sizes[at] = item.height;
+      for (let i = at + 1; i < this.tops.length; i++) this.tops[i] += delta;
+      this.editorAt = -1; this.commentMarks(); this.batchItems();
+    } else this.rebuild();
+    this.handle.focus(); cx.notify();
   }
 
 
@@ -1978,15 +2057,23 @@ export default class Changes extends View {
     const focus = this.handle.is_focused(); this.ring = focus;
     const t = theme(), colors = palette(props()?.palette, t), add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
     const target = this.target(), n = this.comments.length;
-    const commented = new Set();
-    for (const it of this.items) if (it.kind === "comment" && it.from >= 0) for (let j = it.from; j <= it.to; j++) commented.add(`${it.path}|${j}`);
+    const commented = this.commented ?? new Set();
     const wide = this.wideList(), perFile = {};
     for (const c of this.comments) perFile[c.path] = (perFile[c.path] ?? 0) + 1;
     this.perFile = perFile;
     const viewedCount = this.files.filter((f) => this.isViewed(f.path)).length, pinned = this.sticky(), fullPath = this.mainFile() ?? "", fullDoc = this.docs.get(fullPath), fullOn = this.full(fullPath), fullCan = Boolean(fullDoc?.gaps.length);
     this.drawnY = this.scrollY();
     // The second half of scrollToTop, once the first move has been drawn.
-    if (this.topAfter != null) { const i = this.topAfter; this.topAfter = null; cx.timer.after(1, (cx) => { this.scrollItem(i, "top"); cx.notify(); }); }
+    if (this.topAfter) {
+      const jump = this.topAfter; this.topAfter = null;
+      cx.timer.after(1, (cx) => {
+        if (this.jump !== jump) return;
+        const i = this.items.findIndex((it) => it.key === jump.key);
+        if (i >= 0) this.scrollItem(i, jump.strategy ?? "top", true);
+        this.settleJump(jump, cx);
+        cx.notify();
+      });
+    }
     const button = (id, label, primary, action) => div().id(id).h(24).px(10).flex().items_center().rounded(6).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground).text_size(12).font_medium().cursor_pointer().hover((s) => s.opacity(0.88)).on_click(action).child(label);
     const link = (id, label, action) => div().id(id).h(24).px(8).flex().items_center().rounded(6).text_size(12).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(action).child(label);
     // In a pane Herdr draws the frame (border, focus ring, a header naming it "Changes"); elsewhere the panel draws its own.
@@ -2008,6 +2095,9 @@ export default class Changes extends View {
       .child(h_flex().h(framed ? 42 : 38).flex_none().px(framed ? 14 : 10).gap(8).items_center().border_b(1).border_color(t.border)
         .when(framed, (e) => e.child(div().font_semibold().child("Changes")))
         .child(div().h(24).px(8).flex().items_center().rounded(6).border_1().border_color(t.border).text_size(12).text_color(t.muted).child(`${this.files.length} files${viewedCount ? ` · ${viewedCount} reviewed` : ""}`))
+        .when(viewedCount > 0, (e) => e.child(div().id("unmark-all-reviewed").size(24).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Mark all files as not reviewed").on_click((_e, cx) => this.unmarkAllViewed(cx))
+          .child(svg("mods/reviewer/rotate-ccw.svg").size(14))))
         .when(!tight, (e) => e.child(div().text_size(11).text_color(t.ansi2).child(`+${add}`)).child(div().text_size(11).text_color(t.ansi1).child(`−${del}`)))
         .when(Boolean(this.root) && this.hasHead, (e) => e.child(this.scopePicker(t)))
         .child(div().flex_1())
@@ -2037,7 +2127,7 @@ export default class Changes extends View {
           .child(div().w_full().min_w(this.diffWidth).h_full().on_mouse_down("left", (e, cx) => this.pressDiff(e, cx)).on_mouse_move((e, cx) => this.dragDiff(e, cx)).on_mouse_up("left", (_e, cx) => this.releaseDiff(cx))
             .on_mouse_down("right", (e, cx) => this.pressDiff(e, cx, "right")).on_mouse_up("right", (_e, cx) => this.releaseDiff(cx))
             // The sticky header follows the scroll: redraw on each wheel step (the offset read is the list's, already moved).
-            .on_scroll_wheel((_e, cx) => cx.notify()).child(v_virtual_list("changes-diff", this.listItems.length, this.listSizes.length ? this.listSizes : this.row, (i) => this.listItems[i].key,
+            .on_scroll_wheel((_e, cx) => { this.jump = null; this.topAfter = null; cx.notify(); }).child(v_virtual_list("changes-diff", this.listItems.length, this.listSizes.length ? this.listSizes : this.row, (i) => this.listItems[i].key,
             (range) => this.listItems.slice(range.start, range.end).map((batch) => batch.end === batch.start + 1
               ? this.item(this.items[batch.start], t, colors, target, commented)
               : v_flex().w_full().h(batch.height).flex_none().children(this.items.slice(batch.start, batch.end).map((it) => this.item(it, t, colors, target, commented))))).size_full().track_scroll(this.scroll)
@@ -2076,6 +2166,7 @@ export default class Changes extends View {
 
   // A press on a list row: its key says what it is (`h:<path>` header, `r:<i>:<path>` line, `z:<gap>:<path>` a fold, `c:<id>` comment).
   itemClick(k, cx) {
+    if (this.ignoreClick) return;
     if (k.startsWith("b:")) {
       if (k !== this.pressListKey || !this.pressItemKey) return;
       k = this.pressItemKey;
